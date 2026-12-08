@@ -7,9 +7,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
-use hachi::cache::{
-    cache_entry_key, compute_tree_sha256, remove_read_only_tree, set_read_only_recursive,
-};
+#[cfg(unix)]
+use hachi::cache::set_read_only_recursive;
+use hachi::cache::{cache_entry_key, compute_tree_sha256, remove_read_only_tree};
 use hachi::commands::extract_upgrade_notes;
 use hachi::mcp::handle_message;
 use hachi::pin::{HachiPin, read_manifest, write_manifest};
@@ -333,7 +333,7 @@ fn cache_fetch_tag_sha_cross_repo_isolation_readonly_offline_and_integrity() {
         assert_eq!(dir_mode & 0o222, 0, "cached version dir must be read-only");
     }
 
-    // 3. Cross-repository cache isolation (C2): a different repo pinned to the SAME tag `v0.8.0`
+    // 3. Cross-repository cache isolation: a different repo pinned to the SAME tag `v0.8.0`
     // gets its own cache directory and cannot poison `repo_url`.
     let consumer_other = tmp.path().join("consumer-other");
     fs::create_dir_all(&consumer_other).expect("mkdir consumer-other");
@@ -464,7 +464,7 @@ fn git_argument_injection_and_unsafe_protocols_are_refused() {
     fs::create_dir_all(repo.join(".code-generation-config")).expect("mkdir");
     let marker = tmp.path().join("pwned");
 
-    // Attempt C1 attack: `--upload-pack=...` inside `version`.
+    // Attempt option injection: `--upload-pack=...` inside `version`.
     write_file(
         &repo.join(".code-generation-config/hachi.toml"),
         &format!(
@@ -551,7 +551,7 @@ fn init_upgrade_local_override_and_legacy_subtree_fallback() {
     assert!(pin_before.sha256.is_some());
 
     // 2. `hachi upgrade v0.9.0 --no-check` bumps version, updates sha256, prints upgrade notes
-    // even if HACHI_LOCAL_PATH is set in the ambient environment (M7).
+    // even if HACHI_LOCAL_PATH is set in the ambient environment.
     let upg_out = Command::new(hachi_bin())
         .args(["--repo-dir"])
         .arg(&app)
@@ -577,7 +577,7 @@ fn init_upgrade_local_override_and_legacy_subtree_fallback() {
     assert_ne!(pin_before.sha256, pin_after.sha256);
 
     // 3. HACHI_LOCAL_PATH override points at uncommitted local stack edits without pushing,
-    // and `fetch --print-sha256` computes the live local tree hash (not stale manifest sha256, M7).
+    // and `fetch --print-sha256` computes the live local tree hash (not stale manifest sha256).
     let key_090 = cache_entry_key(&repo_url, "v0.9.0").expect("key 090");
     let local_stack = tmp.path().join("local-dev-stack");
     copy_dir_recursive(&cache_dir.join(&key_090).join("stack"), &local_stack);
@@ -666,7 +666,7 @@ Not an upgrade note.
     assert!(notes_x[0].contains("Four-x note."));
     assert!(notes_x[1].contains("Five-x note."));
 
-    // Patch-to-minor upgrade (0.8.1 -> 0.9.0) must include `Upgrading from 0.8.0` (M7).
+    // Patch-to-minor upgrade (0.8.1 -> 0.9.0) must include `Upgrading from 0.8.0`.
     let patch_notes = extract_upgrade_notes(md, "v0.8.1", "v0.9.0");
     assert_eq!(patch_notes.len(), 1);
     assert!(patch_notes[0].contains("Eight note."));
@@ -694,16 +694,17 @@ Not an upgrade note.
 #[test]
 fn mcp_jsonrpc_protocol_validation() {
     // Non-object JSON -> -32600 Invalid Request
-    let r1 = handle_message(&json!(123), true).expect("error response");
-    assert_eq!(r1["error"]["code"], -32600);
+    let non_object = handle_message(&json!(123), true).expect("error response");
+    assert_eq!(non_object["error"]["code"], -32600);
 
     // Missing jsonrpc 2.0 -> -32600
-    let r2 = handle_message(&json!({"id": 1, "method": "ping"}), true).expect("error response");
-    assert_eq!(r2["error"]["code"], -32600);
+    let missing_protocol =
+        handle_message(&json!({"id": 1, "method": "ping"}), true).expect("error response");
+    assert_eq!(missing_protocol["error"]["code"], -32600);
 
     // Unknown tool -> -32602 Invalid params
     let mut server = initialized_server(true);
-    let r3 = server
+    let unknown_tool = server
         .handle_message(&json!({
             "jsonrpc": "2.0",
             "id": 2,
@@ -711,10 +712,10 @@ fn mcp_jsonrpc_protocol_validation() {
             "params": { "name": "nonexistent_tool", "arguments": {} }
         }))
         .expect("error response");
-    assert_eq!(r3["error"]["code"], -32602);
+    assert_eq!(unknown_tool["error"]["code"], -32602);
 
     // Disallowed extra property -> -32602 Invalid params
-    let r4 = server
+    let extra_property = server
         .handle_message(&json!({
             "jsonrpc": "2.0",
             "id": 3,
@@ -722,10 +723,10 @@ fn mcp_jsonrpc_protocol_validation() {
             "params": { "name": "hachi_project_context", "arguments": { "repo_path": ".", "bogus": true } }
         }))
         .expect("error response");
-    assert_eq!(r4["error"]["code"], -32602);
+    assert_eq!(extra_property["error"]["code"], -32602);
 
     // Unsupported client protocolVersion negotiates down to latest supported version.
-    let r5 = handle_message(
+    let negotiated = handle_message(
         &json!({
             "jsonrpc": "2.0",
             "id": 4,
@@ -735,7 +736,7 @@ fn mcp_jsonrpc_protocol_validation() {
         true,
     )
     .expect("init response");
-    assert_eq!(r5["result"]["protocolVersion"], "2025-11-25");
+    assert_eq!(negotiated["result"]["protocolVersion"], "2025-11-25");
 }
 
 #[test]
@@ -770,7 +771,7 @@ fn mcp_stdio_end_to_end_real_stack_all_tools_overrides_precedence_and_gates() {
     );
     write_file(
         &app_repo.join(".code-generation-config/product/contracts/providers.toml"),
-        "[grep_patterns]\nprovider_words = [\"zephyrsms\", \"anthropic\", \"openai\"]\n\n[secret_patterns]\npatterns = []\n\n[staff_console_carve_out]\nscope = \"the staff-only holdings tree under /api/v1/staff/** on the backend\"\nnot_client_contract = \"backend-only staff routes and DTOs, never part of the client wire contract\"\n",
+        "[grep_patterns]\nprovider_words = [\"zephyrsms\", \"quillcompute\", \"vespercloud\"]\n\n[secret_patterns]\npatterns = []\n\n[staff_console_carve_out]\nscope = \"the staff-only holdings tree under /api/v1/staff/** on the backend\"\nnot_client_contract = \"backend-only staff routes and DTOs, never part of the client wire contract\"\n",
     );
     let feat_path = app_repo.join(".code-generation-config/product/features/feature-scope.toml");
     let feat_text = fs::read_to_string(&feat_path)
@@ -780,7 +781,7 @@ fn mcp_stdio_end_to_end_real_stack_all_tools_overrides_precedence_and_gates() {
     write_manifest(
         &app_repo.join(".code-generation-config/hachi.toml"),
         &HachiPin {
-            // Deliberately include project name in repo URL to prove Check 6 excludes hachi.toml (M3).
+            // Deliberately include project name in repo URL to prove Check 6 excludes hachi.toml.
             repo: "https://example.invalid/acmeapp/hachi.git".to_string(),
             version: "v0.9.0".to_string(),
             sha256: None,
@@ -788,7 +789,7 @@ fn mcp_stdio_end_to_end_real_stack_all_tools_overrides_precedence_and_gates() {
     )
     .expect("write hachi.toml");
 
-    // Add a Check-15-valid product-only override rule + matching product compliance row (C4)!
+    // Add a Check-15-valid product-only override rule + matching product compliance row!
     // Must remain intact during `hachi check` to prove Check 15 + MCP both agree.
     write_file(
         &app_repo.join(
@@ -902,7 +903,7 @@ fn mcp_stdio_end_to_end_real_stack_all_tools_overrides_precedence_and_gates() {
         "integer [[modules]].phase must serialize as \"1\""
     );
 
-    // 4. hachi_list_rules includes Check-15 product-override rule (C4) and hides inactive targets.
+    // 4. hachi_list_rules includes Check-15 product-override rule and hides inactive targets.
     let rules_resp = send_rpc(
         &mut stdin,
         &mut reader,
@@ -927,7 +928,7 @@ fn mcp_stdio_end_to_end_real_stack_all_tools_overrides_precedence_and_gates() {
         rules_arr
             .iter()
             .any(|r| r["rule_id"] == "product-audit-log" && r["source"] == "product-override"),
-        "Check-15 product override rule must be visible in hachi_list_rules (C4)"
+        "Check-15 product override rule must be visible in hachi_list_rules"
     );
 
     // 5. Inactive target is rejected with isError: true.
@@ -976,7 +977,7 @@ fn mcp_stdio_end_to_end_real_stack_all_tools_overrides_precedence_and_gates() {
             .is_empty()
     );
 
-    // 7. Stem-shadowing regression (M1): `formatting` on `kotlin-app` MUST return `presentation/formatting.toml`
+    // 7. Stem-shadowing regression: `formatting` on `kotlin-app` MUST return `presentation/formatting.toml`
     // (rule_id == "formatting"), NOT `_cross_cutting/comment-conventions/formatting.toml`!
     let fmt_resp = send_rpc(
         &mut stdin,
@@ -1191,7 +1192,8 @@ fn mcp_stdio_end_to_end_real_stack_all_tools_overrides_precedence_and_gates() {
         );
     }
 
-    drop(stdin);
+    // Child::wait closes the pipe before waiting for the server to exit.
+    child.stdin = Some(stdin);
     let status = child.wait().expect("wait child");
     assert!(status.success());
 
@@ -1222,7 +1224,7 @@ fn symlink_escapes_in_stack_and_product_overrides_are_refused() {
         "unexpected error: {err}"
     );
 
-    // C5 regression: symlinked `product/compliance` dir inside `app_root` must also be refused.
+    // Symlinked `product/compliance` dir inside `app_root` must also be refused.
     let app_root = tmp.path().join("app");
     fs::create_dir_all(app_root.join("product")).expect("mkdir product");
     symlink(&outside, app_root.join("product/compliance")).expect("symlink compliance dir");
@@ -1236,12 +1238,12 @@ fn symlink_escapes_in_stack_and_product_overrides_are_refused() {
 
 #[cfg(unix)]
 #[test]
-fn c1_symlink_escapes_in_pin_gates_fetch_init_and_upgrade_are_refused() {
+fn symlink_escapes_in_pin_gates_fetch_init_and_upgrade_are_refused() {
     use std::os::unix::fs::symlink;
 
-    let tmp = TempDir::new("c1-symlinks");
+    let tmp = TempDir::new("symlink-escapes");
     let cache_dir = tmp.path().join("cache");
-    let (repo_url, _, _) = create_fixture_stack_repo(tmp.path(), "origin-stack", "c1");
+    let (repo_url, _, _) = create_fixture_stack_repo(tmp.path(), "origin-stack", "symlink-escapes");
 
     // 1. Symlinked `.code-generation-config/stack` (LegacySubtree) refused.
     let outside_stack = tmp.path().join("outside-stack");
@@ -1442,7 +1444,7 @@ fn c1_symlink_escapes_in_pin_gates_fetch_init_and_upgrade_are_refused() {
 }
 
 #[test]
-fn c2_git_protocol_allowlist_blocks_all_remote_helpers_and_allows_safe_remotes() {
+fn git_protocol_allowlist_blocks_all_remote_helpers_and_allows_safe_remotes() {
     use hachi::pin::validate_repo_url;
 
     // Disallowed protocols, remote helpers, option injection, and bare paths.
@@ -1497,7 +1499,7 @@ fn c2_git_protocol_allowlist_blocks_all_remote_helpers_and_allows_safe_remotes()
     }
 
     // End-to-end CLI check: `fd::`, `remote::`, and `hg::` fail before spawning git.
-    let tmp = TempDir::new("c2-proto");
+    let tmp = TempDir::new("git-protocols");
     let cache_dir = tmp.path().join("cache");
     let repo = tmp.path().join("app");
     fs::create_dir_all(repo.join(".code-generation-config")).expect("mkdir");
@@ -1526,9 +1528,10 @@ fn c2_git_protocol_allowlist_blocks_all_remote_helpers_and_allows_safe_remotes()
 }
 
 #[test]
-fn c3_same_path_check15_product_override_with_distinct_rule_id_is_queryable() {
-    let tmp = TempDir::new("c3-override");
-    let (repo_url, _, _) = create_fixture_stack_repo(tmp.path(), "origin-stack", "c3");
+fn same_path_check15_product_override_with_distinct_rule_id_is_queryable() {
+    let tmp = TempDir::new("same-path-override");
+    let (repo_url, _, _) =
+        create_fixture_stack_repo(tmp.path(), "origin-stack", "same-path-override");
     let cache_dir = tmp.path().join("cache");
 
     let app = tmp.path().join("app");
@@ -1690,13 +1693,13 @@ fn c3_same_path_check15_product_override_with_distinct_rule_id_is_queryable() {
         "same-path override with identical rule_id must be deduplicated"
     );
 
-    drop(stdin);
+    child.stdin = Some(stdin);
     assert!(child.wait().expect("wait mcp").success());
 }
 
 #[test]
-fn m3_principles_array_exclusions_and_cross_target_product_overrides() {
-    let tmp = TempDir::new("m3-exclusions");
+fn principles_array_exclusions_and_cross_target_product_overrides() {
+    let tmp = TempDir::new("principle-exclusions");
     let stack_root = real_stack_root();
     let app = tmp.path().join("app");
     fs::create_dir_all(&app).expect("mkdir");
@@ -1860,13 +1863,13 @@ fn m3_principles_array_exclusions_and_cross_target_product_overrides() {
         "expected principles[P11] exclusion for graphics, got: {pm_g_ex:?}"
     );
 
-    drop(stdin);
+    child.stdin = Some(stdin);
     assert!(child.wait().expect("wait mcp").success());
 }
 
 #[test]
-fn m6_get_template_rejects_traversal_and_merges_override_directories() {
-    let tmp = TempDir::new("m6-templates");
+fn get_template_rejects_traversal_and_merges_override_directories() {
+    let tmp = TempDir::new("template-traversal-and-overrides");
     let stack = tmp.path().join("stack");
     write_file(
         &stack.join("_cross_target/folder-structures/repo.toml"),
@@ -1997,14 +2000,14 @@ fn m6_get_template_rejects_traversal_and_merges_override_directories() {
         json!(["code-structures/product-only/widget.toml"])
     );
 
-    drop(stdin);
+    child.stdin = Some(stdin);
     assert!(child.wait().expect("wait mcp").success());
 }
 
 #[test]
-fn m1_m2_mcp_protocol_strict_validation_cached_pin_legacy_subtree_and_failing_gates() {
+fn mcp_protocol_strict_validation_cached_pin_legacy_subtree_and_failing_gates() {
     // 1. Protocol version negotiation: every supported revision is echoed, an unsupported one
-    //    gets the latest, and string ids round-trip.
+    //    gets the latest, and string ids are returned unchanged.
     for supported in ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"] {
         let init = handle_message(
             &json!({
@@ -2218,23 +2221,23 @@ fn m1_m2_mcp_protocol_strict_validation_cached_pin_legacy_subtree_and_failing_ga
     let ctx_cached_1 = call(
         &mut stdin,
         &mut reader,
-        "c1",
+        "cached-context",
         "hachi_project_context",
         json!({ "repo_path": cached_app.display().to_string() }),
     );
     assert_eq!(ctx_cached_1["result"]["isError"], false);
-    let c1_json: Value = serde_json::from_str(
+    let cached_context: Value = serde_json::from_str(
         ctx_cached_1["result"]["content"][0]["text"]
             .as_str()
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(c1_json["resolution_mode"], "cached-pin");
+    assert_eq!(cached_context["resolution_mode"], "cached-pin");
 
     let ctx_cached_2 = call(
         &mut stdin,
         &mut reader,
-        "c2",
+        "cached-rules",
         "hachi_list_rules",
         json!({ "repo_path": cached_app.display().to_string(), "target": "rust-backend" }),
     );
@@ -2307,12 +2310,12 @@ fn m1_m2_mcp_protocol_strict_validation_cached_pin_legacy_subtree_and_failing_ga
     assert_eq!(g3_json["timed_out"], true);
     assert_eq!(g3_json["exit_code"], 124);
 
-    drop(stdin);
+    child.stdin = Some(stdin);
     assert!(child.wait().expect("wait mcp").success());
 }
 
 #[test]
-fn m7_upgrade_notes_real_stack_md_multi_patch_minor_upgrades() {
+fn upgrade_notes_real_stack_md_multi_patch_minor_upgrades() {
     let real_md = fs::read_to_string(real_stack_root().join("STACK.md")).expect("read STACK.md");
 
     // 1. v0.9.0 -> v0.10.0 includes ONLY `## Upgrading from 0.9.0`.
@@ -2371,8 +2374,8 @@ fn m7_upgrade_notes_real_stack_md_multi_patch_minor_upgrades() {
 }
 
 #[test]
-fn m5_m9_cache_online_self_heal_vs_offline_and_local_path_without_config_dir() {
-    let tmp = TempDir::new("m5-m9");
+fn cache_online_self_heal_vs_offline_and_local_path_without_config_dir() {
+    let tmp = TempDir::new("cache-repair-and-local-path");
     let cache_dir = tmp.path().join("cache");
     let (repo_url, _, _) = create_fixture_stack_repo(tmp.path(), "origin-stack", "heal");
 
@@ -2524,7 +2527,7 @@ fn m5_m9_cache_online_self_heal_vs_offline_and_local_path_without_config_dir() {
         );
     }
 
-    // 4. M9: `HACHI_LOCAL_PATH` on a bare repo WITHOUT `.code-generation-config/` works across
+    // 4. `HACHI_LOCAL_PATH` on a bare repo WITHOUT `.code-generation-config/` works across
     //    all read-only MCP tools (plus trims target whitespace and falls back to rule stem!).
     let bare_repo = tmp.path().join("bare-repo-no-cfg");
     fs::create_dir_all(&bare_repo).expect("mkdir bare repo");
@@ -2620,14 +2623,14 @@ fn m5_m9_cache_online_self_heal_vs_offline_and_local_path_without_config_dir() {
     );
     assert_eq!(r_comp["result"]["isError"], false);
 
-    drop(stdin);
+    child.stdin = Some(stdin);
     assert!(child.wait().expect("wait mcp").success());
 }
 
 #[cfg(unix)]
 #[test]
-fn r2_m1_timeout_kills_grandchild_process_group_without_hanging_on_pipes() {
-    let tmp = TempDir::new("r2-m1-pgkill");
+fn timeout_kills_grandchild_process_group_without_hanging_on_pipes() {
+    let tmp = TempDir::new("timeout-process-group");
     let app = tmp.path().join("app");
     let stack = app.join(".code-generation-config/stack");
     write_file(
@@ -2693,18 +2696,18 @@ fn r2_m1_timeout_kills_grandchild_process_group_without_hanging_on_pipes() {
     assert_eq!(gate_json["timed_out"], true);
     assert_eq!(gate_json["exit_code"], 124);
 
-    drop(stdin);
+    child.stdin = Some(stdin);
     assert!(child.wait().expect("wait mcp").success());
 }
 
 #[cfg(unix)]
 #[test]
-fn r2_m2_verified_cache_rejects_version_dir_swapped_for_symlink() {
+fn verified_cache_rejects_version_dir_swapped_for_symlink() {
     use std::os::unix::fs::symlink;
 
-    let tmp = TempDir::new("r2-m2-memo-sym");
+    let tmp = TempDir::new("swapped-cache-symlink");
     let cache_dir = tmp.path().join("cache");
-    let (repo_url, _, _) = create_fixture_stack_repo(tmp.path(), "origin-stack", "r2m2");
+    let (repo_url, _, _) = create_fixture_stack_repo(tmp.path(), "origin-stack", "symlink-swap");
 
     let app = tmp.path().join("app");
     fs::create_dir_all(&app).expect("mkdir app");
@@ -2768,8 +2771,8 @@ fn r2_m2_verified_cache_rejects_version_dir_swapped_for_symlink() {
     };
 
     // Call 1 verifies and serves the cached tree inside this running `hachi mcp` process.
-    let r1 = call(&mut stdin, &mut reader, 1);
-    assert_eq!(r1["result"]["isError"], false);
+    let before_swap = call(&mut stdin, &mut reader, 1);
+    assert_eq!(before_swap["result"]["isError"], false);
 
     // Move `<cache>/<key>` aside and replace it with a symlink pointing to the moved copy
     // (leaving `.meta/<key>.json` and the moved `stack/` completely intact!).
@@ -2785,26 +2788,26 @@ fn r2_m2_verified_cache_rejects_version_dir_swapped_for_symlink() {
     symlink(&moved_dir, &version_dir).expect("swap version_dir with symlink");
 
     // Call 2 MUST re-verify the entry (detecting the version_dir symlink swap) and fail closed!
-    let r2 = call(&mut stdin, &mut reader, 2);
+    let after_swap = call(&mut stdin, &mut reader, 2);
     assert_eq!(
-        r2["result"]["isError"], true,
-        "swapped symlink version_dir must be rejected, got: {r2:?}"
+        after_swap["result"]["isError"], true,
+        "swapped symlink version_dir must be rejected, got: {after_swap:?}"
     );
-    let err_text = r2["result"]["content"][0]["text"].as_str().unwrap();
+    let err_text = after_swap["result"]["content"][0]["text"].as_str().unwrap();
     assert!(
         err_text.contains("symlink"),
         "expected symlink rejection, got: {err_text}"
     );
 
-    drop(stdin);
+    child.stdin = Some(stdin);
     assert!(child.wait().expect("wait mcp").success());
 }
 
 #[test]
-fn r2_m3_and_minors_git_boundary_nonexistent_path_max_timeout_and_sha_normalization() {
-    let tmp = TempDir::new("r2-m3-minors");
+fn git_boundary_nonexistent_path_max_timeout_and_sha_normalization() {
+    let tmp = TempDir::new("git-boundary-timeout-digest");
 
-    // M3: Nested unconfigured git repo inside an outer hachi-configured repo stops at inner `.git`.
+    // Nested unconfigured git repo inside an outer hachi-configured repo stops at inner `.git`.
     let outer = tmp.path().join("outer-hachi-repo");
     fs::create_dir_all(outer.join(".code-generation-config")).expect("mkdir outer cfg");
     run_git(&outer, &["init", "--quiet"]);
@@ -2821,7 +2824,7 @@ fn r2_m3_and_minors_git_boundary_nonexistent_path_max_timeout_and_sha_normalizat
         "discover_repo_root must stop at inner .git boundary and never hijack outer .code-generation-config/"
     );
 
-    // m3: Nonexistent `--repo-dir` fails with NotFound instead of walking into a parent repo.
+    // Nonexistent `--repo-dir` fails with NotFound instead of walking into a parent repo.
     let missing_path = outer.join("does-not-exist");
     let err_missing = hachi::pin::discover_repo_root(&missing_path)
         .expect_err("nonexistent repo_dir must fail with NotFound");
@@ -2843,7 +2846,7 @@ fn r2_m3_and_minors_git_boundary_nonexistent_path_max_timeout_and_sha_normalizat
         String::from_utf8_lossy(&cli_missing.stderr)
     );
 
-    // m1: HACHI_GATE_TIMEOUT_SECS = u64::MAX must clamp cleanly and never panic!
+    // HACHI_GATE_TIMEOUT_SECS = u64::MAX must clamp cleanly and never panic!
     let app = tmp.path().join("timeout-clamp-app");
     let stack = app.join(".code-generation-config/stack");
     write_file(
@@ -2874,9 +2877,10 @@ fn r2_m3_and_minors_git_boundary_nonexistent_path_max_timeout_and_sha_normalizat
     );
     assert!(String::from_utf8_lossy(&huge_timeout.stdout).contains("ok-clamped"));
 
-    // m4: `ensure_cached` normalizes uppercase and `sha256:`-prefixed digests cleanly.
+    // `ensure_cached` normalizes uppercase and `sha256:`-prefixed digests cleanly.
     let cache_dir = tmp.path().join("cache");
-    let (repo_url, _, _) = create_fixture_stack_repo(tmp.path(), "origin-stack", "r2m4");
+    let (repo_url, _, _) =
+        create_fixture_stack_repo(tmp.path(), "origin-stack", "digest-normalization");
     let sha_app = tmp.path().join("sha-app");
     fs::create_dir_all(&sha_app).expect("mkdir sha-app");
     write_manifest(
@@ -2944,7 +2948,7 @@ fn r2_m3_and_minors_git_boundary_nonexistent_path_max_timeout_and_sha_normalizat
         "expected InvalidManifest for invalid sha256 in ensure_cached, got: {err_bad:?}"
     );
 
-    // m6: Git-committed submodule/gitlink (mode 160000) is rejected on fetch.
+    // Git-committed submodule/gitlink (mode 160000) is rejected on fetch.
     let sub_origin = tmp.path().join("submod-origin");
     fs::create_dir_all(&sub_origin).expect("mkdir submod-origin");
     run_git(&sub_origin, &["init", "--quiet"]);
@@ -3000,11 +3004,11 @@ fn r2_m3_and_minors_git_boundary_nonexistent_path_max_timeout_and_sha_normalizat
 }
 
 #[test]
-fn r3_c1_git_hook_env_vars_do_not_corrupt_fetch_or_bypass_symlink_rejection() {
-    let tmp = TempDir::new("r3-c1-gitenv");
+fn git_hook_env_vars_do_not_corrupt_fetch_or_bypass_symlink_rejection() {
+    let tmp = TempDir::new("git-hook-environment");
     let cache_dir = tmp.path().join("cache");
     let (repo_url, sha_080, _sha_090) =
-        create_fixture_stack_repo(tmp.path(), "origin-stack", "r3c1");
+        create_fixture_stack_repo(tmp.path(), "origin-stack", "hook-environment");
 
     // Create an unrelated "caller" git repo simulating a running git pre-commit/pre-push hook.
     let caller_repo = tmp.path().join("caller-repo");
@@ -3130,8 +3134,8 @@ fn r3_c1_git_hook_env_vars_do_not_corrupt_fetch_or_bypass_symlink_rejection() {
 
 #[cfg(unix)]
 #[test]
-fn r3_m1_early_exit_child_with_orphaned_pipe_descendant_does_not_hang() {
-    let tmp = TempDir::new("r3-m1-orphan");
+fn early_exit_child_with_orphaned_pipe_descendant_does_not_hang() {
+    let tmp = TempDir::new("orphaned-pipes");
     let app = tmp.path().join("app");
     let stack = app.join(".code-generation-config/stack");
     write_file(
@@ -3188,8 +3192,8 @@ fn r3_m1_early_exit_child_with_orphaned_pipe_descendant_does_not_hang() {
 }
 
 #[test]
-fn r3_minors_symlinked_meta_dir_cli_truncation_warning_and_ds_store_skipped() {
-    let tmp = TempDir::new("r3-minors");
+fn symlinked_meta_dir_cli_truncation_warning_and_ds_store_skipped() {
+    let tmp = TempDir::new("meta-symlink-output-finder");
 
     // Minor #3: Symlinked `.meta` container directory is refused (both online and offline).
     #[cfg(unix)]
@@ -3201,7 +3205,8 @@ fn r3_minors_symlinked_meta_dir_cli_truncation_warning_and_ds_store_skipped() {
         fs::create_dir_all(&outside_meta).expect("mkdir outside-meta");
         symlink(&outside_meta, cache_dir.join(".meta")).expect("symlink .meta");
 
-        let (repo_url, _, _) = create_fixture_stack_repo(tmp.path(), "origin-stack", "r3m3");
+        let (repo_url, _, _) =
+            create_fixture_stack_repo(tmp.path(), "origin-stack", "symlinked-meta");
         let app = tmp.path().join("app");
         fs::create_dir_all(&app).expect("mkdir app");
         write_manifest(
@@ -3314,13 +3319,13 @@ fn r3_minors_symlinked_meta_dir_cli_truncation_warning_and_ds_store_skipped() {
         body["available_templates"],
         json!(["code-structures/domain/entity.toml"])
     );
-    drop(stdin);
+    child.stdin = Some(stdin);
     assert!(child.wait().expect("wait mcp").success());
 }
 
 #[test]
-fn r4_minors_init_validates_layer_symlinks_skips_ds_store_and_fetch_flags_conflict() {
-    let tmp = TempDir::new("r4-minors");
+fn init_validates_layer_symlinks_skips_ds_store_and_fetch_flags_conflict() {
+    let tmp = TempDir::new("init-validation-and-fetch-flags");
 
     // Minor #4: `--print-sha256` and `--print-root` are mutually exclusive in clap.
     let conflict = Command::new(hachi_bin())
@@ -3416,8 +3421,8 @@ fn r4_minors_init_validates_layer_symlinks_skips_ds_store_and_fetch_flags_confli
 }
 
 #[test]
-fn r5_module_phase_integer_and_folder_structure_category_metadata() {
-    let tmp = TempDir::new("r5-schema");
+fn module_phase_integer_and_folder_structure_category_metadata() {
+    let tmp = TempDir::new("module-schema");
     let stack_root = real_stack_root();
     let app = tmp.path().join("app");
     fs::create_dir_all(&app).expect("mkdir app");
@@ -3577,13 +3582,9 @@ features = ["LF-03"]
         "expected clap conflict error for --todo --binds, got: {conflict_stderr}"
     );
 
-    drop(stdin);
+    child.stdin = Some(stdin);
     assert!(child.wait().expect("wait mcp").success());
 }
-
-// ---------------------------------------------------------------------------------------------
-// Round 10 regressions
-// ---------------------------------------------------------------------------------------------
 
 /// A `hachi --repo-dir <repo>` command isolated from ambient hachi settings.
 fn hachi_cmd(repo: &Path) -> Command {
@@ -3599,7 +3600,6 @@ fn hachi_cmd(repo: &Path) -> Command {
 /// A running `hachi mcp` child process driven one JSON-RPC line at a time.
 struct McpSession {
     child: std::process::Child,
-    stdin: Option<std::process::ChildStdin>,
     reader: BufReader<std::process::ChildStdout>,
     next_id: i64,
 }
@@ -3632,11 +3632,9 @@ impl McpSession {
             .stderr(Stdio::null())
             .spawn()
             .expect("spawn hachi mcp");
-        let stdin = child.stdin.take();
         let reader = BufReader::new(child.stdout.take().expect("stdout"));
         Self {
             child,
-            stdin,
             reader,
             next_id: 1,
         }
@@ -3649,7 +3647,7 @@ impl McpSession {
 
     /// Send one frame and read the one response line it produces.
     fn request(&mut self, frame: Value) -> Value {
-        let stdin = self.stdin.as_mut().expect("stdin open");
+        let stdin = self.child.stdin.as_mut().expect("stdin open");
         writeln!(stdin, "{}", serde_json::to_string(&frame).unwrap()).expect("write frame");
         stdin.flush().expect("flush");
         let mut line = String::new();
@@ -3670,7 +3668,6 @@ impl McpSession {
 
     /// Close stdin and require a clean exit.
     fn finish(mut self) {
-        drop(self.stdin.take());
         assert!(self.child.wait().expect("wait mcp").success());
     }
 }
@@ -3894,11 +3891,11 @@ impl Drop for Witness {
 }
 
 #[test]
-fn r10_c1_commit_pin_is_fetched_by_object_id_and_verified_on_cache_hits() {
-    let tmp = TempDir::new("r10-c1");
+fn commit_pin_is_fetched_by_object_id_and_verified_on_cache_hits() {
+    let tmp = TempDir::new("commit-pin");
     let cache_dir = tmp.path().join("cache");
     let (repo_url, sha_080, sha_090) =
-        create_fixture_stack_repo(tmp.path(), "origin-stack", "r10c1");
+        create_fixture_stack_repo(tmp.path(), "origin-stack", "commit-pin");
     let origin = tmp.path().join("origin-stack");
 
     // A remote branch AND tag spelled exactly like the v0.8.0 commit ID, both at v0.9.0.
@@ -3937,7 +3934,7 @@ fn r10_c1_commit_pin_is_fetched_by_object_id_and_verified_on_cache_hits() {
     assert_eq!(read_json(&meta_path)["resolved_commit"], sha_080);
     let rule = fs::read_to_string(cache_dir.join(&key).join(rule_rel)).expect("read rule");
     assert!(
-        rule.contains("r10c1-v080") && !rule.contains("r10c1-v090"),
+        rule.contains("commit-pin-v080") && !rule.contains("commit-pin-v090"),
         "a same-named remote ref hijacked the commit pin: {rule}"
     );
 
@@ -4035,12 +4032,12 @@ fn r10_c1_commit_pin_is_fetched_by_object_id_and_verified_on_cache_hits() {
 
 #[cfg(unix)]
 #[test]
-fn r10_m2_running_mcp_session_reverifies_nested_cache_edits() {
+fn running_mcp_session_reverifies_nested_cache_edits() {
     use std::os::unix::fs::PermissionsExt;
 
-    let tmp = TempDir::new("r10-m2");
+    let tmp = TempDir::new("mcp-cache-reverification");
     let cache_dir = tmp.path().join("cache");
-    let (repo_url, _, _) = create_fixture_stack_repo(tmp.path(), "origin-stack", "r10m2");
+    let (repo_url, _, _) = create_fixture_stack_repo(tmp.path(), "origin-stack", "reverify-cache");
 
     let app = tmp.path().join("app");
     write_pin(&app, &repo_url, "v0.9.0");
@@ -4115,12 +4112,12 @@ fn r10_m2_running_mcp_session_reverifies_nested_cache_edits() {
     let mut online = McpSession::spawn(|cmd| {
         cmd.env("HACHI_CACHE_DIR", &cache_dir);
     });
-    for round in 0..2 {
+    for attempt in 0..2 {
         let served = tool_payload(&get_rule(&mut online));
         let content = served["content"].as_str().unwrap();
         assert!(
             content.contains("Backend four layers") && !content.contains("TAMPERED"),
-            "round {round} served unverified bytes: {content}"
+            "attempt {attempt} served unverified bytes: {content}"
         );
         tamper();
     }
@@ -4129,11 +4126,11 @@ fn r10_m2_running_mcp_session_reverifies_nested_cache_edits() {
 
 #[cfg(unix)]
 #[test]
-fn r10_m3_non_utf8_tree_paths_are_refused_before_checkout_and_in_the_digest() {
+fn non_utf8_tree_paths_are_refused_before_checkout_and_in_the_digest() {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
 
-    let tmp = TempDir::new("r10-m3");
+    let tmp = TempDir::new("non-utf8-tree-path");
     let cache_dir = tmp.path().join("cache");
 
     let origin = tmp.path().join("origin");
@@ -4206,7 +4203,7 @@ fn r10_m3_non_utf8_tree_paths_are_refused_before_checkout_and_in_the_digest() {
 }
 
 #[test]
-fn r10_m4_tool_annotations_match_what_the_tools_can_do() {
+fn tool_annotations_match_what_the_tools_can_do() {
     let annotations = |offline: bool| -> Vec<(String, Value)> {
         let resp = initialized_server(offline)
             .handle_message(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
@@ -4258,7 +4255,7 @@ fn r10_m4_tool_annotations_match_what_the_tools_can_do() {
 }
 
 #[test]
-fn r10_m5_credentials_in_pin_urls_are_rejected_and_never_echoed() {
+fn credentials_in_pin_urls_are_rejected_and_never_echoed() {
     use hachi::pin::{redact_repo_url, validate_repo_url};
 
     const SECRET: &str = "s3cr3t-T0ken";
@@ -4310,7 +4307,7 @@ fn r10_m5_credentials_in_pin_urls_are_rejected_and_never_echoed() {
     }
 
     // 2. The pin is never written, cached, or shown.
-    let tmp = TempDir::new("r10-m5");
+    let tmp = TempDir::new("pin-url-credentials");
     let cache_dir = tmp.path().join("cache");
     let credential_url = format!("https://deploy:{SECRET}@example.invalid/team/hachi.git");
 
@@ -4425,8 +4422,8 @@ fn r10_m5_credentials_in_pin_urls_are_rejected_and_never_echoed() {
 
 #[cfg(unix)]
 #[test]
-fn r10_m6_timed_out_gate_terminates_orphaned_descendants() {
-    let tmp = TempDir::new("r10-m6");
+fn timed_out_gate_terminates_orphaned_descendants() {
+    let tmp = TempDir::new("gate-orphan-timeout");
     let app = tmp.path().join("app");
     let mut witness = Witness::new(tmp.path(), "descendant");
     // The direct child exits at once and leaves a background descendant holding its output.
@@ -4471,8 +4468,8 @@ fn r10_m6_timed_out_gate_terminates_orphaned_descendants() {
 }
 
 #[test]
-fn r10_m7_m6_shell_gates_use_the_resolved_repository_and_disable_bytecode() {
-    let tmp = TempDir::new("r10-m7");
+fn shell_gates_use_the_resolved_repository_and_disable_bytecode() {
+    let tmp = TempDir::new("shell-gate-repository");
 
     // The "caller" repository whose hook environment hachi is launched from.
     let caller = tmp.path().join("caller");
@@ -4523,14 +4520,14 @@ fn r10_m7_m6_shell_gates_use_the_resolved_repository_and_disable_bytecode() {
         "gate read the caller's index: {stdout}"
     );
     assert!(stdout.contains("gitdir=unset"), "{stdout}");
-    // m6: nested Python started by a shell gate inherits bytecode suppression.
+    // nested Python started by a shell gate inherits bytecode suppression.
     assert!(stdout.contains("pyflag=1"), "{stdout}");
 }
 
 #[cfg(unix)]
 #[test]
-fn r10_m8_fifo_query_input_is_refused_without_blocking_the_server() {
-    let tmp = TempDir::new("r10-m8");
+fn fifo_query_input_is_refused_without_blocking_the_server() {
+    let tmp = TempDir::new("query-fifo");
     let app = tmp.path().join("app");
     write_legacy_app(&app, &[]);
     let config_dir = app.join(".code-generation-config/config");
@@ -4570,8 +4567,8 @@ fn r10_m8_fifo_query_input_is_refused_without_blocking_the_server() {
 }
 
 #[test]
-fn r10_m9_failed_init_leaves_no_pin_and_a_plain_retry_succeeds() {
-    let tmp = TempDir::new("r10-m9");
+fn failed_init_leaves_no_pin_and_a_plain_retry_succeeds() {
+    let tmp = TempDir::new("failed-init-retry");
     let local_stack = tmp.path().join("local-stack");
     write_file(
         &local_stack.join("_cross_target/folder-structures/repo.toml"),
@@ -4644,8 +4641,8 @@ fn r10_m9_failed_init_leaves_no_pin_and_a_plain_retry_succeeds() {
 }
 
 #[test]
-fn r10_m10_non_regular_manifest_is_an_error_not_a_legacy_fallback() {
-    let tmp = TempDir::new("r10-m10");
+fn non_regular_manifest_is_an_error_not_a_legacy_fallback() {
+    let tmp = TempDir::new("non-regular-manifest");
     let app = tmp.path().join("app");
     write_legacy_app(
         &app,
@@ -4732,8 +4729,8 @@ fn r10_m10_non_regular_manifest_is_an_error_not_a_legacy_fallback() {
 }
 
 #[test]
-fn r10_m11_repo_path_selects_the_exact_directory_given() {
-    let tmp = TempDir::new("r10-m11");
+fn repo_path_selects_the_exact_directory_given() {
+    let tmp = TempDir::new("exact-repo-path");
     let local_stack = tmp.path().join("local-stack");
     write_file(
         &local_stack.join("_cross_target/folder-structures/repo.toml"),
@@ -4788,7 +4785,7 @@ fn r10_m11_repo_path_selects_the_exact_directory_given() {
 }
 
 #[test]
-fn r10_m12_batches_are_served_only_on_the_revision_that_requires_them() {
+fn batches_are_served_only_on_the_revision_that_requires_them() {
     use hachi::mcp::McpServer;
 
     let initialize = |server: &mut McpServer, version: &str| {
@@ -4888,8 +4885,8 @@ fn r10_m12_batches_are_served_only_on_the_revision_that_requires_them() {
 }
 
 #[test]
-fn r10_m13_upgrade_from_a_cold_commit_pin_lists_every_applicable_section() {
-    let tmp = TempDir::new("r10-m13");
+fn upgrade_from_a_cold_commit_pin_lists_every_applicable_section() {
+    let tmp = TempDir::new("cold-commit-upgrade");
 
     // A stack whose pinned commit is at 0.7.0 and whose `v0.9.0` documents three upgrades.
     let origin = tmp.path().join("origin");
@@ -4988,7 +4985,7 @@ fn r10_m13_upgrade_from_a_cold_commit_pin_lists_every_applicable_section() {
 }
 
 #[test]
-fn r10_minor_m1_compressed_ipv6_remotes_are_accepted_and_helpers_still_refused() {
+fn compressed_ipv6_remotes_are_accepted_and_helpers_still_refused() {
     use hachi::pin::validate_repo_url;
 
     for good in [
@@ -5034,7 +5031,7 @@ fn r10_minor_m1_compressed_ipv6_remotes_are_accepted_and_helpers_still_refused()
 }
 
 #[test]
-fn r10_minor_m2_initialize_requires_version_capabilities_and_client_info() {
+fn initialize_requires_version_capabilities_and_client_info() {
     let initialize = |params: Option<Value>| {
         let mut req = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize" });
         if let Some(params) = params {
@@ -5101,7 +5098,7 @@ fn r10_minor_m2_initialize_requires_version_capabilities_and_client_info() {
 }
 
 #[test]
-fn r10_minor_m3_transport_read_failure_is_an_error_and_end_of_input_is_not() {
+fn transport_read_failure_is_an_error_and_end_of_input_is_not() {
     use std::io::Read;
 
     /// Yields its bytes, then fails like a broken transport instead of reporting end of input.
@@ -5139,7 +5136,7 @@ fn r10_minor_m3_transport_read_failure_is_an_error_and_end_of_input_is_not() {
     // End to end: a directory handle as stdin makes every read fail.
     #[cfg(unix)]
     {
-        let tmp = TempDir::new("r10-m3-stdin");
+        let tmp = TempDir::new("closed-stdin");
         let dir_handle = fs::File::open(tmp.path()).expect("open directory");
         let out = Command::new(hachi_bin())
             .arg("mcp")
@@ -5159,7 +5156,7 @@ fn r10_minor_m3_transport_read_failure_is_an_error_and_end_of_input_is_not() {
 }
 
 #[test]
-fn r10_minor_m4_explicit_null_optional_arguments_are_invalid_params() {
+fn explicit_null_optional_arguments_are_invalid_params() {
     for bad_call in [
         json!({ "name": "hachi_list_rules", "arguments": { "repo_path": ".", "target": null } }),
         json!({ "name": "hachi_list_rules", "arguments": { "repo_path": ".", "category": null } }),
@@ -5180,8 +5177,8 @@ fn r10_minor_m4_explicit_null_optional_arguments_are_invalid_params() {
 }
 
 #[test]
-fn r10_minor_m5_project_context_reports_module_roles() {
-    let tmp = TempDir::new("r10-m5-roles");
+fn project_context_reports_module_roles() {
+    let tmp = TempDir::new("project-context-module-roles");
     let local_stack = tmp.path().join("local-stack");
     write_file(
         &local_stack.join("_cross_target/folder-structures/repo.toml"),
@@ -5271,7 +5268,7 @@ fn real_python_311() -> Option<PathBuf> {
 
 #[cfg(unix)]
 #[test]
-fn r10_minor_m6_m7_python_probe_disables_bytecode_and_relative_hachi_python_is_anchored() {
+fn python_probe_disables_bytecode_and_relative_hachi_python_is_anchored() {
     use std::os::unix::fs::PermissionsExt;
 
     let Some(real_python) = real_python_311() else {
@@ -5279,7 +5276,7 @@ fn r10_minor_m6_m7_python_probe_disables_bytecode_and_relative_hachi_python_is_a
         return;
     };
 
-    let tmp = TempDir::new("r10-m6-m7");
+    let tmp = TempDir::new("relative-python-probe");
     let local_stack = tmp.path().join("local-stack");
     write_file(
         &local_stack.join("_cross_target/folder-structures/repo.toml"),
@@ -5342,10 +5339,6 @@ fn r10_minor_m6_m7_python_probe_disables_bytecode_and_relative_hachi_python_is_a
     );
     assert!(!local_stack.join("scripts/__pycache__").exists());
 }
-
-// ---------------------------------------------------------------------------------------------
-// Round 11 regressions
-// ---------------------------------------------------------------------------------------------
 
 /// Make every directory from `root` down to `path`'s parent writable (cache entries are read-only).
 #[cfg(unix)]
@@ -5410,10 +5403,10 @@ fn output_within(mut cmd: Command, limit: std::time::Duration, what: &str) -> st
 
 #[cfg(unix)]
 #[test]
-fn r11_m1_m2_published_cache_refuses_unhashed_entries_and_fifos_and_self_heals() {
-    let tmp = TempDir::new("r11-m1");
+fn published_cache_refuses_unhashed_entries_and_fifos_and_self_heals() {
+    let tmp = TempDir::new("invalid-cached-tree");
     let cache_dir = tmp.path().join("cache");
-    let (repo_url, _, _) = create_fixture_stack_repo(tmp.path(), "origin-stack", "r11m1");
+    let (repo_url, _, _) = create_fixture_stack_repo(tmp.path(), "origin-stack", "invalid-cache");
     let app = tmp.path().join("app");
     write_pin(&app, &repo_url, "v0.9.0");
     write_file(
@@ -5432,7 +5425,7 @@ fn r11_m1_m2_published_cache_refuses_unhashed_entries_and_fifos_and_self_heals()
     let entry = cache_dir.join(cache_entry_key(&repo_url, "v0.9.0").expect("key"));
     let stack = entry.join("stack");
 
-    // M1: bytes beneath an excluded name never contributed to the digest, so a lookup must
+    // bytes beneath an excluded name never contributed to the digest, so a lookup must
     // never serve them.
     for injected in [
         "rust-backend/code-structures/__pycache__/evil.toml",
@@ -5475,7 +5468,7 @@ fn r11_m1_m2_published_cache_refuses_unhashed_entries_and_fifos_and_self_heals()
         assert!(!path.exists(), "{injected} survived the re-export");
     }
 
-    // M2: a FIFO swapped in for a cached file fails verification at once, without blocking.
+    // a FIFO swapped in for a cached file fails verification at once, without blocking.
     let stack_md = stack.join("STACK.md");
     open_up(&entry, &stack_md);
     fs::remove_file(&stack_md).expect("remove STACK.md");
@@ -5502,10 +5495,10 @@ fn r11_m1_m2_published_cache_refuses_unhashed_entries_and_fifos_and_self_heals()
 
 #[cfg(unix)]
 #[test]
-fn r11_m3_writable_cache_whose_lock_cannot_be_taken_is_never_read_unlocked() {
-    let tmp = TempDir::new("r11-m3");
+fn writable_cache_whose_lock_cannot_be_taken_is_never_read_unlocked() {
+    let tmp = TempDir::new("unavailable-cache-lock");
     let cache_dir = tmp.path().join("cache");
-    let (repo_url, _, _) = create_fixture_stack_repo(tmp.path(), "origin-stack", "r11m3");
+    let (repo_url, _, _) = create_fixture_stack_repo(tmp.path(), "origin-stack", "cache-lock");
     let app = tmp.path().join("app");
     write_pin(&app, &repo_url, "v0.9.0");
     let fetch = |offline: bool| {
@@ -5557,7 +5550,7 @@ fn r11_m3_writable_cache_whose_lock_cannot_be_taken_is_never_read_unlocked() {
 }
 
 #[test]
-fn r11_m4_file_authority_credentials_and_http_query_data_are_refused_and_never_echoed() {
+fn file_authority_credentials_and_http_query_data_are_refused_and_never_echoed() {
     use hachi::pin::{redact_repo_url, validate_repo_url};
 
     const SECRET: &str = "s3cr3t-T0ken";
@@ -5599,7 +5592,7 @@ fn r11_m4_file_authority_credentials_and_http_query_data_are_refused_and_never_e
 
     // A local-override `init` never needs a fetch, so it must refuse the URL before storing or
     // printing it.
-    let tmp = TempDir::new("r11-m4");
+    let tmp = TempDir::new("file-authority-http-query");
     let local_stack = tmp.path().join("local-stack");
     write_file(
         &local_stack.join("_cross_target/folder-structures/repo.toml"),
@@ -5631,9 +5624,9 @@ fn r11_m4_file_authority_credentials_and_http_query_data_are_refused_and_never_e
 }
 
 #[test]
-fn r11_m5_malformed_manifest_diagnostics_never_echo_values() {
+fn malformed_manifest_diagnostics_never_echo_values() {
     const SECRET: &str = "sample-s3cr3t-value";
-    let tmp = TempDir::new("r11-m5");
+    let tmp = TempDir::new("malformed-manifest-redaction");
     let app = tmp.path().join("app");
     let manifest = app.join(".code-generation-config/hachi.toml");
     let cases = [
@@ -5696,9 +5689,10 @@ fn r11_m5_malformed_manifest_diagnostics_never_echo_values() {
 }
 
 #[test]
-fn r11_m6_sha1_pins_fetch_whatever_the_machine_default_object_format() {
-    let tmp = TempDir::new("r11-m6");
-    let (repo_url, sha_080, _) = create_fixture_stack_repo(tmp.path(), "origin-stack", "r11m6");
+fn sha1_pins_fetch_whatever_the_machine_default_object_format() {
+    let tmp = TempDir::new("sha1-pin-object-format");
+    let (repo_url, sha_080, _) =
+        create_fixture_stack_repo(tmp.path(), "origin-stack", "sha1-format");
     for (label, version) in [("commit", sha_080.as_str()), ("tag", "v0.9.0")] {
         let app = tmp.path().join(format!("app-{label}"));
         let cache_dir = tmp.path().join(format!("cache-{label}"));
@@ -5730,8 +5724,8 @@ fn r11_m6_sha1_pins_fetch_whatever_the_machine_default_object_format() {
 }
 
 #[test]
-fn r11_m7_export_is_the_committed_blobs_whatever_this_machine_configures() {
-    let tmp = TempDir::new("r11-m7");
+fn export_is_the_committed_blobs_whatever_this_machine_configures() {
+    let tmp = TempDir::new("export-committed-blobs");
     let origin = tmp.path().join("origin");
     fs::create_dir_all(&origin).expect("mkdir origin");
     run_git(&origin, &["init", "--quiet"]);
@@ -5792,8 +5786,8 @@ fn r11_m7_export_is_the_committed_blobs_whatever_this_machine_configures() {
 }
 
 #[test]
-fn r11_m8_concurrent_plain_inits_never_mix_two_versions() {
-    let tmp = TempDir::new("r11-m8");
+fn concurrent_plain_inits_never_mix_two_versions() {
+    let tmp = TempDir::new("concurrent-inits");
     let make_stack = |name: &str| -> PathBuf {
         let stack = tmp.path().join(name);
         write_file(
@@ -5817,8 +5811,8 @@ fn r11_m8_concurrent_plain_inits_never_mix_two_versions() {
         (make_stack("beta"), "v2.0.0", "beta"),
     ];
 
-    for round in 0..6 {
-        let app = tmp.path().join(format!("app-{round}"));
+    for attempt in 0..6 {
+        let app = tmp.path().join(format!("app-{attempt}"));
         let children: Vec<_> = stacks
             .iter()
             .map(|(stack, version, _)| {
@@ -5843,11 +5837,11 @@ fn r11_m8_concurrent_plain_inits_never_mix_two_versions() {
             .collect();
         assert_eq!(
             succeeded, 1,
-            "round {round}: exactly one init may publish: {stderrs:?}"
+            "attempt {attempt}: exactly one init may publish: {stderrs:?}"
         );
         assert!(
             stderrs.iter().any(|e| e.contains("already exists")),
-            "round {round}: {stderrs:?}"
+            "attempt {attempt}: {stderrs:?}"
         );
 
         let cfg = app.join(".code-generation-config");
@@ -5860,10 +5854,10 @@ fn r11_m8_concurrent_plain_inits_never_mix_two_versions() {
             .expect("config dir")
             .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(names.len(), 120, "round {round}: {names:?}");
+        assert_eq!(names.len(), 120, "attempt {attempt}: {names:?}");
         assert!(
             names.iter().all(|name| name.starts_with(winner)),
-            "round {round}: templates of two versions under the {winner} pin: {names:?}"
+            "attempt {attempt}: templates of two versions under the {winner} pin: {names:?}"
         );
         assert!(
             fs::read_to_string(cfg.join("product/product.toml"))
@@ -5875,10 +5869,10 @@ fn r11_m8_concurrent_plain_inits_never_mix_two_versions() {
 
 #[cfg(unix)]
 #[test]
-fn r11_m9_forced_init_keeps_the_permissions_of_the_files_it_replaces() {
+fn forced_init_keeps_the_permissions_of_the_files_it_replaces() {
     use std::os::unix::fs::PermissionsExt;
 
-    let tmp = TempDir::new("r11-m9");
+    let tmp = TempDir::new("forced-init-permissions");
     let local_stack = tmp.path().join("local-stack");
     write_file(
         &local_stack.join("_cross_target/folder-structures/repo.toml"),
@@ -5936,8 +5930,8 @@ fn r11_m9_forced_init_keeps_the_permissions_of_the_files_it_replaces() {
 }
 
 #[test]
-fn r11_m11_upgrade_discloses_an_unknown_previous_version_in_every_case() {
-    let tmp = TempDir::new("r11-m11");
+fn upgrade_discloses_an_unknown_previous_version_in_every_case() {
+    let tmp = TempDir::new("invalid-cached-tree1");
     let origin = tmp.path().join("origin");
     fs::create_dir_all(&origin).expect("mkdir origin");
     run_git(&origin, &["init", "--quiet"]);
@@ -6034,8 +6028,8 @@ fn r11_m11_upgrade_discloses_an_unknown_previous_version_in_every_case() {
 }
 
 #[test]
-fn r11_m12_shell_gates_refuse_a_work_tree_larger_than_the_project() {
-    let tmp = TempDir::new("r11-m12");
+fn shell_gates_refuse_a_work_tree_larger_than_the_project() {
+    let tmp = TempDir::new("invalid-cached-tree2");
     let outer = tmp.path().join("outer");
     fs::create_dir_all(&outer).expect("mkdir outer");
     run_git(&outer, &["init", "--quiet"]);
@@ -6111,10 +6105,10 @@ fn r11_m12_shell_gates_refuse_a_work_tree_larger_than_the_project() {
 
 #[cfg(unix)]
 #[test]
-fn r11_m13_interrupting_or_terminating_hachi_kills_and_reaps_its_running_gate() {
+fn interrupting_or_terminating_hachi_kills_and_reaps_its_running_gate() {
     use std::os::unix::process::{CommandExt, ExitStatusExt};
 
-    let tmp = TempDir::new("r11-m13");
+    let tmp = TempDir::new("invalid-cached-tree3");
     for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
         let app = tmp.path().join(format!("app-{signal}"));
         let mut witness = Witness::new(tmp.path(), &format!("gate-{signal}"));
@@ -6165,8 +6159,8 @@ fn r11_m13_interrupting_or_terminating_hachi_kills_and_reaps_its_running_gate() 
 }
 
 #[test]
-fn r11_m15_tool_results_have_an_aggregate_size_limit() {
-    let tmp = TempDir::new("r11-m15");
+fn tool_results_have_an_aggregate_size_limit() {
+    let tmp = TempDir::new("invalid-cached-tree5");
     let app = tmp.path().join("app");
     write_legacy_app(&app, &[]);
     // Five folder-structure files, each under the 2 MiB per-file cap, together over 8 MiB.
@@ -6202,7 +6196,7 @@ fn r11_m15_tool_results_have_an_aggregate_size_limit() {
 }
 
 #[test]
-fn r11_m15_batch_responses_stream_into_one_array_line() {
+fn batch_responses_stream_into_one_array_line() {
     use hachi::mcp::{McpServer, serve_io};
 
     let ping = |id: i64| json!({ "jsonrpc": "2.0", "id": id, "method": "ping" });
@@ -6240,10 +6234,11 @@ fn r11_m15_batch_responses_stream_into_one_array_line() {
 }
 
 #[test]
-fn r11_minor_m1_abbreviated_commit_ids_are_refused_and_exact_refs_still_resolve() {
-    let tmp = TempDir::new("r11-minor-m1");
+fn abbreviated_commit_ids_are_refused_and_exact_refs_still_resolve() {
+    let tmp = TempDir::new("abbreviated-commit-ids");
     let cache_dir = tmp.path().join("cache");
-    let (repo_url, sha_080, _) = create_fixture_stack_repo(tmp.path(), "origin-stack", "r11mm1");
+    let (repo_url, sha_080, _) =
+        create_fixture_stack_repo(tmp.path(), "origin-stack", "abbreviated-commit");
     let origin = tmp.path().join("origin-stack");
     run_git(&origin, &["branch", "release-0.8", &sha_080]);
     let fetch = |version: &str| {
@@ -6283,7 +6278,7 @@ fn r11_minor_m1_abbreviated_commit_ids_are_refused_and_exact_refs_still_resolve(
 }
 
 #[test]
-fn r11_minor_m2_scp_form_ipv6_remotes_are_accepted() {
+fn scp_form_ipv6_remotes_are_accepted() {
     use hachi::pin::validate_repo_url;
 
     for good in [
@@ -6308,7 +6303,7 @@ fn r11_minor_m2_scp_form_ipv6_remotes_are_accepted() {
 }
 
 #[test]
-fn r11_minor_m3_m4_relative_repo_paths_and_unissued_cursors_are_invalid_params() {
+fn relative_repo_paths_and_unissued_cursors_are_invalid_params() {
     let mut server = initialized_server(true);
     for repo_path in [".", "consumer", "./consumer", "../consumer", " /abs"] {
         let resp = server
@@ -6350,7 +6345,7 @@ fn r11_minor_m3_m4_relative_repo_paths_and_unissued_cursors_are_invalid_params()
 }
 
 #[test]
-fn r12_m7_explicit_null_params_are_invalid_params() {
+fn explicit_null_params_are_invalid_params() {
     let mut server = initialized_server(true);
     for method in ["tools/list", "tools/call", "ping"] {
         let resp = server
@@ -6380,7 +6375,7 @@ fn r12_m7_explicit_null_params_are_invalid_params() {
 }
 
 #[test]
-fn r12_m9_the_session_lifecycle_is_enforced() {
+fn the_session_lifecycle_is_enforced() {
     // Before `initialize`, only `ping` is answered.
     let mut server = hachi::mcp::McpServer::new(true);
     for method in ["tools/list", "tools/call"] {
@@ -6454,10 +6449,6 @@ fn r12_m9_the_session_lifecycle_is_enforced() {
     session.finish();
 }
 
-// ---------------------------------------------------------------------------------------------
-// Round 12 regressions
-// ---------------------------------------------------------------------------------------------
-
 /// Tag `tag` in the git repository `repo` as a commit holding exactly `files` (path, content),
 /// built with plumbing, so its paths never have to exist on this machine's file system.
 fn tag_tree(repo: &Path, tag: &str, files: &[(&str, &str)]) {
@@ -6500,8 +6491,8 @@ fn tag_tree(repo: &Path, tag: &str, files: &[(&str, &str)]) {
 }
 
 #[test]
-fn r12_c1_m7_unportable_or_case_colliding_tree_paths_are_refused_before_publication() {
-    let tmp = TempDir::new("r12-c1");
+fn unportable_or_case_colliding_tree_paths_are_refused_before_publication() {
+    let tmp = TempDir::new("unportable-tree-paths");
     let origin = tmp.path().join("origin");
     fs::create_dir_all(&origin).expect("mkdir origin");
     run_git(&origin, &["init", "--quiet"]);
@@ -6580,12 +6571,13 @@ fn r12_c1_m7_unportable_or_case_colliding_tree_paths_are_refused_before_publicat
 
 #[cfg(unix)]
 #[test]
-fn r12_m1_m6_cache_hits_need_the_published_shape_and_the_current_export_format() {
+fn cache_hits_need_the_published_shape_and_the_current_export_format() {
     use std::os::unix::fs::PermissionsExt;
 
-    let tmp = TempDir::new("r12-m1-m6");
+    let tmp = TempDir::new("published-cache-format");
     let cache_dir = tmp.path().join("cache");
-    let (repo_url, _, _) = create_fixture_stack_repo(tmp.path(), "origin-stack", "r12m1");
+    let (repo_url, _, _) =
+        create_fixture_stack_repo(tmp.path(), "origin-stack", "published-format");
     let app = tmp.path().join("app");
     let manifest = write_pin(&app, &repo_url, "v0.9.0");
     let fetch = |offline: bool| {
@@ -6601,7 +6593,7 @@ fn r12_m1_m6_cache_hits_need_the_published_shape_and_the_current_export_format()
     let entry = cache_dir.join(&key);
     let meta_path = cache_dir.join(".meta").join(format!("{key}.json"));
 
-    // M1: anything beside stack/ is read by the pre-0.9.0 `--config-root <entry>` fallback but
+    // anything beside stack/ is read by the pre-0.9.0 `--config-root <entry>` fallback but
     // never hashed, and an empty directory can hide a template elsewhere: both are refused
     // offline and rebuilt online.
     for (injected, expected) in [
@@ -6626,7 +6618,7 @@ fn r12_m1_m6_cache_hits_need_the_published_shape_and_the_current_export_format()
         assert!(!injected.exists(), "{injected:?} survived the rebuild");
     }
 
-    // M6: metadata an earlier release wrote (no export format) is never served: refused offline,
+    // metadata an earlier release wrote (no export format) is never served: refused offline,
     // rebuilt online.
     let make_legacy = |recorded_sha: Option<&str>| {
         fs::set_permissions(&meta_path, fs::Permissions::from_mode(0o644)).expect("chmod meta");
@@ -6660,7 +6652,7 @@ fn r12_m1_m6_cache_hits_need_the_published_shape_and_the_current_export_format()
         .expect("digest")
         .to_string();
 
-    // M6: a pin whose digest was recorded from a legacy entry gets a migration diagnostic that
+    // a pin whose digest was recorded from a legacy entry gets a migration diagnostic that
     // names both digests and the command recording the new one.
     let legacy_digest = "a".repeat(64);
     make_legacy(Some(&legacy_digest));
@@ -6687,15 +6679,15 @@ fn r12_m1_m6_cache_hits_need_the_published_shape_and_the_current_export_format()
 
 #[cfg(unix)]
 #[test]
-fn r12_m2_a_cached_stack_stays_locked_until_its_gate_has_finished() {
-    let tmp = TempDir::new("r12-m2");
+fn a_cached_stack_stays_locked_until_its_gate_has_finished() {
+    let tmp = TempDir::new("cache-gate-lock");
     let cache_dir = tmp.path().join("cache");
-    let (repo_url, _, _) = create_fixture_stack_repo(tmp.path(), "origin-stack", "r12m2");
+    let (repo_url, _, _) = create_fixture_stack_repo(tmp.path(), "origin-stack", "gate-lock");
     let origin = tmp.path().join("origin-stack");
     // A gate that signals it started and then waits until the test releases it.
     write_file(
         &origin.join("repo-scripts/check_boundaries.sh"),
-        "#!/usr/bin/env bash\ntouch \"$HACHI_R12_DIR/started\"\nwhile [ ! -e \"$HACHI_R12_DIR/release\" ]; do sleep 0.05; done\necho gate-released\n",
+        "#!/usr/bin/env bash\ntouch \"$HACHI_TEST_GATE_SIGNAL_DIR/started\"\nwhile [ ! -e \"$HACHI_TEST_GATE_SIGNAL_DIR/release\" ]; do sleep 0.05; done\necho gate-released\n",
     );
     run_git(&origin, &["add", "-A"]);
     run_git(&origin, &["commit", "-q", "-m", "waiting gate"]);
@@ -6709,7 +6701,7 @@ fn r12_m2_a_cached_stack_stays_locked_until_its_gate_has_finished() {
     let gate = hachi_cmd(&app)
         .arg("boundaries")
         .env("HACHI_CACHE_DIR", &cache_dir)
-        .env("HACHI_R12_DIR", &signals)
+        .env("HACHI_TEST_GATE_SIGNAL_DIR", &signals)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -6749,12 +6741,12 @@ fn r12_m2_a_cached_stack_stays_locked_until_its_gate_has_finished() {
 }
 
 #[test]
-fn r12_m4_m5_m3_minor_supplied_values_fail_cleanly_and_never_leak() {
-    let tmp = TempDir::new("r12-m4");
-    let (repo_url, _, _) = create_fixture_stack_repo(tmp.path(), "origin-stack", "r12m4");
+fn supplied_values_fail_cleanly_and_never_leak() {
+    let tmp = TempDir::new("invalid-input-redaction");
+    let (repo_url, _, _) = create_fixture_stack_repo(tmp.path(), "origin-stack", "supplied-values");
     let cache_dir = tmp.path().join("cache");
 
-    // M4: an `@` inside a rejected query or fragment unmasks nothing.
+    // an `@` inside a rejected query or fragment unmasks nothing.
     let app = tmp.path().join("app-url");
     for url in [
         "https://example.invalid/stack.git?token=abc@leak-one",
@@ -6773,7 +6765,7 @@ fn r12_m4_m5_m3_minor_supplied_values_fail_cleanly_and_never_leak() {
         );
     }
 
-    // M5: a blank digest, in the pin or on the command line, fails instead of disabling the
+    // a blank digest, in the pin or on the command line, fails instead of disabling the
     // integrity check.
     let app = tmp.path().join("app-sha");
     let manifest = app.join(".code-generation-config/hachi.toml");
@@ -6801,7 +6793,7 @@ fn r12_m4_m5_m3_minor_supplied_values_fail_cleanly_and_never_leak() {
         assert_eq!(fs::read_to_string(&manifest).expect("manifest"), before);
     }
 
-    // m3: every `/`-separated component follows git's ref rules.
+    // every `/`-separated component follows git's ref rules.
     let local = tmp.path().join("origin-stack");
     let app = tmp.path().join("app-ref");
     for bad in ["release/.draft", "release/x.lock"] {
@@ -6819,9 +6811,9 @@ fn r12_m4_m5_m3_minor_supplied_values_fail_cleanly_and_never_leak() {
 }
 
 #[test]
-fn r12_m8_inits_through_different_caches_still_take_turns() {
-    let tmp = TempDir::new("r12-m8");
-    let (repo_url, _, _) = create_fixture_stack_repo(tmp.path(), "origin-stack", "r12m8");
+fn inits_through_different_caches_still_take_turns() {
+    let tmp = TempDir::new("init-across-caches");
+    let (repo_url, _, _) = create_fixture_stack_repo(tmp.path(), "origin-stack", "init-lock");
     // Warm both caches, so the race is between the template copies and the pins.
     let caches = [tmp.path().join("cache-a"), tmp.path().join("cache-b")];
     for (cache, version) in caches.iter().zip(["v0.8.0", "v0.9.0"]) {
@@ -6837,8 +6829,8 @@ fn r12_m8_inits_through_different_caches_still_take_turns() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
-    for round in 0..4 {
-        let app = tmp.path().join(format!("app-{round}"));
+    for attempt in 0..4 {
+        let app = tmp.path().join(format!("app-{attempt}"));
         let children: Vec<_> = caches
             .iter()
             .zip(["v0.8.0", "v0.9.0"])
@@ -6864,20 +6856,20 @@ fn r12_m8_inits_through_different_caches_still_take_turns() {
         assert_eq!(
             outputs.iter().filter(|o| o.status.success()).count(),
             1,
-            "round {round}: exactly one init may publish: {stderrs:?}"
+            "attempt {attempt}: exactly one init may publish: {stderrs:?}"
         );
         assert!(
             stderrs.iter().any(|e| e.contains("already exists")),
-            "round {round}: {stderrs:?}"
+            "attempt {attempt}: {stderrs:?}"
         );
     }
 }
 
 #[test]
-fn r12_m11_m12_upgrade_notes_for_date_branches_and_unversioned_destinations() {
-    let tmp = TempDir::new("r12-m11");
+fn upgrade_notes_for_date_branches_and_unversioned_destinations() {
+    let tmp = TempDir::new("date-branch-upgrades");
     let cache_dir = tmp.path().join("cache");
-    let (repo_url, _, _) = create_fixture_stack_repo(tmp.path(), "origin-stack", "r12m11");
+    let (repo_url, _, _) = create_fixture_stack_repo(tmp.path(), "origin-stack", "upgrade-notes");
     let origin = tmp.path().join("origin-stack");
     // A date-named branch at v0.8.0, a v0.8.1 patch release, and a `maintenance` branch whose
     // STACK.md declares no version.
@@ -6912,14 +6904,14 @@ fn r12_m11_m12_upgrade_notes_for_date_branches_and_unversioned_destinations() {
         String::from_utf8_lossy(&out.stdout).into_owned()
     };
 
-    // M11: a branch named like a date names no version: the unknown previous version is
+    // a branch named like a date names no version: the unknown previous version is
     // disclosed and every section before the destination is listed.
     let dated = upgrade("2026.12.07", "v0.9.0");
     assert!(dated.contains("could not be determined"), "{dated}");
     assert!(dated.contains("Add outbound wire table."), "{dated}");
     assert!(dated.contains("Adopt hachi.toml"), "{dated}");
 
-    // M12: from a patch release to an unversioned destination, the preceding patch heading
+    // from a patch release to an unversioned destination, the preceding patch heading
     // still applies, as it does towards a versioned one.
     let maintenance = upgrade("v0.8.1", "maintenance");
     assert!(
@@ -6933,8 +6925,8 @@ fn r12_m11_m12_upgrade_notes_for_date_branches_and_unversioned_destinations() {
 }
 
 #[test]
-fn r12_m13_m8_shell_gates_need_the_project_as_git_top_level_and_keep_its_exact_name() {
-    let tmp = TempDir::new("r12-m13");
+fn shell_gates_need_the_project_as_git_top_level_and_keep_its_exact_name() {
+    let tmp = TempDir::new("gate-exact-work-tree");
     let scripts = [
         (
             "check_module_files.sh",
@@ -6978,7 +6970,7 @@ fn r12_m13_m8_shell_gates_need_the_project_as_git_top_level_and_keep_its_exact_n
     );
     session.finish();
 
-    // m8: a project whose directory name ends in a newline is its own top level.
+    // a project whose directory name ends in a newline is its own top level.
     #[cfg(unix)]
     {
         let odd = tmp.path().join("odd\n");
@@ -6998,12 +6990,12 @@ fn r12_m13_m8_shell_gates_need_the_project_as_git_top_level_and_keep_its_exact_n
 }
 
 #[test]
-fn r12_m17_m6_query_budgets_count_what_is_gathered_and_template_paths_keep_their_spelling() {
-    let tmp = TempDir::new("r12-m17");
+fn query_budgets_count_what_is_gathered_and_template_paths_keep_their_spelling() {
+    let tmp = TempDir::new("query-budgets-and-template-paths");
     let app = tmp.path().join("app");
     write_legacy_app(&app, &[]);
     let stack = app.join(".code-generation-config/stack");
-    // m6: only `normal` exists; `normal ` (with a trailing space) names nothing.
+    // only `normal` exists; `normal ` (with a trailing space) names nothing.
     write_file(
         &stack.join("rust-backend/code-structures/normal"),
         "plain = true\n",
@@ -7014,13 +7006,13 @@ fn r12_m17_m6_query_budgets_count_what_is_gathered_and_template_paths_keep_their
         &stack.join("rust-backend/comment-structures/shadow"),
         "comment = true\n",
     );
-    // M17: one placeholder repeated many times is one warning.
+    // one placeholder repeated many times is one warning.
     let placeholders = vec!["\"[fill]\""; 20_000].join(", ");
     write_file(
         &app.join(".code-generation-config/product/product.toml"),
         &format!("[targets]\nactive = [\"_cross_target\", \"rust-backend\", {placeholders}]\n"),
     );
-    // M17: an ambiguous stem lists a bounded number of candidates.
+    // an ambiguous stem lists a bounded number of candidates.
     for i in 0..30 {
         write_file(
             &stack.join(format!("rust-backend/design-rules/g{i:02}/dup.toml")),
@@ -7618,7 +7610,7 @@ fn failing_git_diagnostics_mask_repository_urls_in_arguments_and_stderr() {
     let shim = tmp.path().join("bin/git");
     write_file(
         &shim,
-        "#!/bin/sh\nlast=\nfor arg in \"$@\"; do last=\"$arg\"; done\ncase \" $* \" in\n  *\" init \"*) exit 0 ;;\n  *\" remote add \"*) printf 'fatal: could not read %s\\n' \"$last\" >&2; exit 128 ;;\nesac\nexit 128\n",
+        "#!/bin/sh\nlast=\nfor arg in \"$@\"; do before_last=\"$last\"; last=\"$arg\"; done\ncase \" $* \" in\n  *\" init \"*) exit 0 ;;\n  *\" remote add \"*) repo=\"$last\" ;;\n  *\" clone \"*) repo=\"$before_last\" ;;\n  *) exit 128 ;;\nesac\nprintf 'fatal: could not read %s\\nfatal: transport reported %s\\n' \"$repo\" \"$HACHI_TEST_TRANSPORT_DIAGNOSTIC\" >&2\nexit 128\n",
     );
     fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).expect("executable git shim");
     let path = format!(
@@ -7628,45 +7620,131 @@ fn failing_git_diagnostics_mask_repository_urls_in_arguments_and_stderr() {
     );
     let cache_dir = tmp.path().join("cache");
     let app = tmp.path().join("app");
-    for (name, url, masked, secrets) in [
+    for (name, url, masked, transport, masked_transport, secret) in [
         (
             "ssh",
             "ssh://deploy-user@example.invalid/team/hachi.git",
             "ssh://<redacted>@example.invalid/team/hachi.git",
-            &["deploy-user"][..],
+            "deploy-user@example.invalid",
+            "<redacted>@example.invalid",
+            "deploy-user",
         ),
         (
             "file",
             "file:///srv/releases/hachi.git?sig=TOKEN123#frag456",
             "file:///srv/releases/hachi.git?<redacted>",
-            &["TOKEN123", "frag456"][..],
+            "/srv/releases/hachi.git?sig=TOKEN123#frag456",
+            "/srv/releases/hachi.git?<redacted>",
+            "TOKEN123",
+        ),
+        (
+            "file-localhost",
+            "file://LOCALHOST/tmp/releases/hachi.git?sig=TOKEN123",
+            "file://LOCALHOST/tmp/releases/hachi.git?<redacted>",
+            "/tmp/releases/hachi.git?sig=TOKEN123",
+            "/tmp/releases/hachi.git?<redacted>",
+            "TOKEN123",
+        ),
+        (
+            "uppercase-file",
+            "FILE:///tmp/releases/hachi.git?sig=TOKEN123",
+            "FILE:///tmp/releases/hachi.git?<redacted>",
+            "/tmp/releases/hachi.git?sig=TOKEN123",
+            "/tmp/releases/hachi.git?<redacted>",
+            "TOKEN123",
+        ),
+        (
+            "ipv6-with-port",
+            "ssh://deploy-user@[::1]:2222/team/hachi.git",
+            "ssh://<redacted>@[::1]:2222/team/hachi.git",
+            "deploy-user@::1",
+            "<redacted>@::1",
+            "deploy-user",
+        ),
+        (
+            "ipv6-without-port",
+            "ssh://deploy-user@[::1]/team/hachi.git",
+            "ssh://<redacted>@[::1]/team/hachi.git",
+            "deploy-user@::1",
+            "<redacted>@::1",
+            "deploy-user",
+        ),
+        (
+            "scp",
+            "deploy-user@example.invalid:team/hachi.git",
+            "<redacted>@example.invalid:team/hachi.git",
+            "deploy-user@example.invalid",
+            "<redacted>@example.invalid",
+            "deploy-user",
         ),
     ] {
-        write_pin(&app, url, &"0".repeat(40));
-        let out = hachi_cmd(&app)
-            .arg("fetch")
-            .env("HACHI_CACHE_DIR", &cache_dir)
-            .env("PATH", &path)
-            .output()
-            .expect("run fetch with failing git");
-        assert!(!out.status.success(), "{name}: fetch unexpectedly passed");
-        let diagnostic = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert!(diagnostic.contains(masked), "{name}: {diagnostic}");
-        assert!(!diagnostic.contains(url), "{name}: {diagnostic}");
-        for secret in secrets {
+        for (version, expected_error) in [
+            (
+                "0000000000000000000000000000000000000000",
+                format!("git remote add -- origin {masked} exited"),
+            ),
+            (
+                "v0.8.0",
+                format!("could not fetch 'v0.8.0' from '{masked}' as a branch or tag"),
+            ),
+        ] {
+            write_pin(&app, url, version);
+            let out = hachi_cmd(&app)
+                .arg("fetch")
+                .env("HACHI_CACHE_DIR", &cache_dir)
+                .env("HACHI_TEST_TRANSPORT_DIAGNOSTIC", transport)
+                .env("PATH", &path)
+                .output()
+                .expect("run fetch with failing git");
+            assert!(!out.status.success(), "{name}: fetch unexpectedly passed");
+            let diagnostic = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(diagnostic.contains(&expected_error), "{name}: {diagnostic}");
+            assert!(
+                diagnostic.contains(&format!("fatal: could not read {masked}\n")),
+                "{name}: {diagnostic}"
+            );
+            assert!(
+                diagnostic.contains(&format!("fatal: transport reported {masked_transport}")),
+                "{name}: {diagnostic}"
+            );
             assert!(!diagnostic.contains(secret), "{name}: {diagnostic}");
+            assert!(!diagnostic.contains("frag456"), "{name}: {diagnostic}");
         }
     }
 }
 
 #[cfg(unix)]
 #[test]
-fn a_fetch_purges_stale_staging_and_backup_entries_without_following_symlinks() {
-    use std::os::unix::fs::symlink;
+fn a_failed_localhost_clone_masks_the_query_in_gits_local_path() {
+    let tmp = TempDir::new("git-localhost-redaction");
+    let app = tmp.path().join("app");
+    let missing = tmp.path().join("missing.git");
+    let path = missing.display();
+    write_pin(
+        &app,
+        &format!("file://LOCALHOST{path}?sig=TOKEN123"),
+        "v0.8.0",
+    );
+
+    let out = hachi_cmd(&app)
+        .arg("fetch")
+        .env("HACHI_CACHE_DIR", tmp.path().join("cache"))
+        .output()
+        .expect("fetch from a missing file URL");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(stderr.contains(&format!("'{path}?<redacted>'")), "{stderr}");
+    assert!(!stderr.contains("TOKEN123"), "{stderr}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_fetch_purges_only_its_stale_staging_entries_without_following_symlinks() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
 
     let tmp = TempDir::new("stale-staging");
     let (repo_url, _, _) = create_fixture_stack_repo(tmp.path(), "origin-stack", "stale");
@@ -7677,18 +7755,26 @@ fn a_fetch_purges_stale_staging_and_backup_entries_without_following_symlinks() 
     let staging = cache_dir.join(".staging");
     let stale = staging.join(format!("{key}-111-1"));
     let backup = staging.join(format!("old-{key}-222-2"));
+    let metadata = staging.join(format!("meta-{key}-123-456.json"));
     write_file(&stale.join("fetch/.git/HEAD"), "ref: refs/heads/main\n");
     write_file(&backup.join("stack/_cross_target/old.toml"), "old = true\n");
+    write_file(&metadata, "{}\n");
     set_read_only_recursive(&stale).expect("read-only stale stage");
     set_read_only_recursive(&backup).expect("read-only stale backup");
+    fs::set_permissions(&metadata, fs::Permissions::from_mode(0o444))
+        .expect("read-only stale metadata");
 
     let outside = tmp.path().join("outside");
     write_file(&outside.join("sentinel"), "unchanged\n");
     let stale_link = staging.join(format!("{key}-333-3"));
     symlink(&outside, &stale_link).expect("stale symlink");
+    let metadata_link = staging.join(format!("meta-{key}-333-3.json"));
+    symlink(outside.join("sentinel"), &metadata_link).expect("stale metadata symlink");
     let other_key = cache_entry_key(&repo_url, "v0.9.0").expect("other key");
     let unrelated = staging.join(format!("{other_key}-444-4"));
     write_file(&unrelated.join("keep"), "other key\n");
+    let shared_prefix = staging.join(format!("{key}-extra-123-456"));
+    write_file(&shared_prefix.join("keep"), "key with a shared prefix\n");
 
     let out = hachi_cmd(&app)
         .arg("fetch")
@@ -7702,8 +7788,11 @@ fn a_fetch_purges_stale_staging_and_backup_entries_without_following_symlinks() 
     );
     assert!(!stale.exists());
     assert!(!backup.exists());
+    assert!(!metadata.exists());
     assert!(!stale_link.exists());
+    assert!(!metadata_link.exists());
     assert!(unrelated.join("keep").is_file());
+    assert!(shared_prefix.join("keep").is_file());
     assert_eq!(
         fs::read_to_string(outside.join("sentinel")).expect("outside sentinel"),
         "unchanged\n"

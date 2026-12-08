@@ -95,7 +95,7 @@ pub fn run_check_config(
     let mut args_display = vec![runner.display_label(offline), script.display().to_string()];
     if supports_stack_root {
         // Explicitly anchor --config-root to app_root so check_config.py never infers a parent
-        // directory outside the repository or cache (C3).
+        // directory outside the repository or cache.
         cmd.arg("--config-root")
             .arg(&resolved.app_root)
             .arg("--stack-root")

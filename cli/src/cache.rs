@@ -539,17 +539,29 @@ pub fn ensure_cached(pin: &HachiPin, offline_flag: bool) -> Result<CachedEntry> 
     )))
 }
 
-/// Remove staging and backup entries left by an interrupted fetch of this cache key.
+/// Remove staging, backup and metadata entries left by an interrupted fetch of this cache key.
 ///
 /// The caller holds the key's exclusive lock. Unrelated keys are untouched, and removal never
 /// follows a symlink found at or below a stale entry.
 fn remove_stale_staging_entries(staging_root: &Path, key: &str) -> Result<()> {
-    let stage_prefix = format!("{key}-");
-    let backup_prefix = format!("old-{key}-");
+    let patterns = [
+        (format!("{key}-"), ""),
+        (format!("old-{key}-"), ""),
+        (format!("meta-{key}-"), ".json"),
+    ];
     for entry in fs::read_dir(staging_root).map_err(|e| HachiError::io(staging_root, e))? {
         let entry = entry.map_err(|e| HachiError::io(staging_root, e))?;
         let stale = entry.file_name().to_str().is_some_and(|name| {
-            name.starts_with(&stage_prefix) || name.starts_with(&backup_prefix)
+            patterns.iter().any(|(prefix, extension)| {
+                name.strip_prefix(prefix)
+                    .and_then(|tag| tag.strip_suffix(*extension))
+                    .and_then(|tag| tag.split_once('-'))
+                    .is_some_and(|(pid, nanos)| {
+                        [pid, nanos].iter().all(|part| {
+                            !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())
+                        })
+                    })
+            })
         });
         if stale {
             remove_read_only_tree(&entry.path())?;
@@ -1084,7 +1096,7 @@ fn clone_branch_or_tag(
     if !out.status.success() {
         return Err(HachiError::Git(format!(
             "could not fetch '{version}' from '{}' as a branch or tag (a version is a tag, a branch or a full 40- or 64-digit commit ID; abbreviated commit IDs are not accepted): {}",
-            redact_repo_url(repo),
+            redact_git_diagnostic(repo, repo),
             redact_git_diagnostic(String::from_utf8_lossy(&out.stderr).trim(), repo)
         )));
     }
@@ -1594,32 +1606,40 @@ fn run_git(dir: &Path, repo: &str, args: &[&str], timeout: Duration) -> Result<(
 fn redact_git_diagnostic(diagnostic: &str, repo: &str) -> String {
     let masked = redact_repo_url(repo);
     let mut out = diagnostic.replace(repo, &masked);
-    if let Some(rest) = repo.strip_prefix("file://") {
-        let masked_rest = masked.strip_prefix("file://").unwrap_or(&masked);
-        out = out.replace(rest, masked_rest);
-        if let Some(local_path) = rest
-            .strip_prefix("localhost")
-            .filter(|p| p.starts_with('/'))
-        {
-            let masked_local = masked_rest.strip_prefix("localhost").unwrap_or(masked_rest);
-            out = out.replace(local_path, masked_local);
+    let authority = if let Some((scheme, rest)) = repo.split_once("://") {
+        if scheme.eq_ignore_ascii_case("file") {
+            let masked_rest = &masked[scheme.len() + "://".len()..];
+            out = out.replace(rest, masked_rest);
+            if let Some((host, _)) = rest.split_once('/')
+                && host.eq_ignore_ascii_case("localhost")
+            {
+                let masked_local = masked_rest.strip_prefix(host).unwrap_or(masked_rest);
+                out = out.replace(&rest[host.len()..], masked_local);
+            }
+            return out;
         }
-    } else if let Some((userinfo, host)) = repo
-        .split_once("://")
-        .and_then(|(_, rest)| rest.split('/').next())
+        rest.split('/').next()
+    } else {
+        pin::split_scp_remote(repo).map(|(authority, _)| authority)
+    };
+    let Some((userinfo, host)) = authority
         .and_then(|authority| authority.split_once('@'))
         .filter(|(userinfo, _)| !userinfo.is_empty())
-    {
+    else {
+        return out;
+    };
+    let mut mask_userinfo = |host: &str| {
         out = out.replace(&format!("{userinfo}@{host}"), &format!("<redacted>@{host}"));
-        if let Some((bare_host, _)) = host
-            .rsplit_once(':')
-            .filter(|(h, _)| !h.contains(']') || h.ends_with(']'))
-        {
-            out = out.replace(
-                &format!("{userinfo}@{bare_host}"),
-                &format!("<redacted>@{bare_host}"),
-            );
+    };
+    mask_userinfo(host);
+    if host.starts_with('[') {
+        if let Some(close) = host.find(']') {
+            mask_userinfo(&host[..=close]);
+            // Git passes IPv6 literals to SSH without the brackets.
+            mask_userinfo(&host[1..close]);
         }
+    } else if let Some((bare_host, _)) = host.rsplit_once(':') {
+        mask_userinfo(bare_host);
     }
     out
 }
@@ -2447,6 +2467,40 @@ mod tests {
         remove_read_only_tree(&stage).expect("cleanup");
     }
 
+    #[test]
+    fn stale_staging_cleanup_matches_only_the_given_key_and_numeric_suffixes() {
+        let root = scratch("staging-cleanup");
+        let key = "version-digest";
+        let stale = [
+            "version-digest-123-456",
+            "old-version-digest-123-456",
+            "meta-version-digest-123-456.json",
+        ];
+        let unrelated = [
+            "version-digest-extra-123-456",
+            "old-version-digest-extra-123-456",
+            "meta-version-digest-extra-123-456.json",
+            "version-digest--456",
+            "old-version-digest-123-",
+            "meta-version-digest-１２３-456.json",
+            "version-digest-123-456-789",
+            "meta-version-digest-123-456.json.bak",
+        ];
+        for name in stale.into_iter().chain(unrelated) {
+            write(&root.join(name), "staging contents");
+        }
+
+        remove_stale_staging_entries(&root, key).expect("purge stale staging entries");
+
+        for name in stale {
+            assert!(!root.join(name).exists(), "{name} was retained");
+        }
+        for name in unrelated {
+            assert!(root.join(name).is_file(), "{name} was removed");
+        }
+        remove_read_only_tree(&root).expect("cleanup");
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_fetched_repository_that_cannot_be_removed_stops_the_publication() {
@@ -2610,6 +2664,50 @@ mod tests {
             "{ssh_stderr}"
         );
         assert!(!ssh_stderr.contains("deploy-user"), "{ssh_stderr}");
+    }
+
+    #[test]
+    fn git_diagnostics_mask_file_urls_and_the_paths_git_prints() {
+        let path = "/tmp/releases/hachi.git";
+        for prefix in ["file://LOCALHOST", "FILE://"] {
+            let repo = format!("{prefix}{path}?sig=TOKEN123");
+            let rest = repo.split_once("://").expect("file URL").1;
+            let diagnostic = format!("fatal: '{repo}' '{rest}' '{path}?sig=TOKEN123'");
+            let masked = format!("{path}?<redacted>");
+            let masked_rest = rest.replace(&format!("{path}?sig=TOKEN123"), &masked);
+            assert_eq!(
+                redact_git_diagnostic(&diagnostic, &repo),
+                format!("fatal: '{prefix}{masked}' '{masked_rest}' '{masked}'")
+            );
+        }
+    }
+
+    #[test]
+    fn git_diagnostics_mask_bracketed_and_unbracketed_ssh_userinfo() {
+        for (repo, hosts) in [
+            (
+                "ssh://deploy-user@[::1]:2222/team/hachi.git",
+                &["[::1]:2222", "[::1]", "::1"][..],
+            ),
+            (
+                "ssh://deploy-user@[::1]/team/hachi.git",
+                &["[::1]", "::1"][..],
+            ),
+            (
+                "deploy-user@example.invalid:team/hachi.git",
+                &["example.invalid"][..],
+            ),
+            ("deploy-user@[::1]:team/hachi.git", &["[::1]", "::1"][..]),
+        ] {
+            for host in hosts {
+                let stderr = format!("deploy-user@{host}: Permission denied");
+                assert_eq!(
+                    redact_git_diagnostic(&stderr, repo),
+                    format!("<redacted>@{host}: Permission denied"),
+                    "{repo}"
+                );
+            }
+        }
     }
 
     #[test]

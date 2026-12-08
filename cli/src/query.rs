@@ -1250,7 +1250,7 @@ pub fn get_rule(
         }
     };
 
-    // Enforce active-binding scoping for `_cross_target` rules too (M4).
+    // Enforce active-binding scoping for `_cross_target` rules too.
     if target == ARBITER
         && let Some(arr) = parsed
             .get("metadata")
@@ -1787,7 +1787,7 @@ pub fn get_template(
     let app = ctx.app.as_ref();
 
     // Validate caller path BEFORE prefixing any directory so absolute paths like "/etc/passwd"
-    // or backslash traversal always fail with PathEscape (Minor 1). The path keeps its exact
+    // or backslash traversal always fail with PathEscape. The path keeps its exact
     // spelling: `normal ` names a different file than `normal`.
     let normalized = normalize_relative_input(rel_path)?;
     let joined = path_components(&normalized).join("/");

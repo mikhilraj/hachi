@@ -317,7 +317,7 @@ pub fn redact_repo_url(url: &str) -> String {
 ///
 /// A bracketed host (`git@[2001:db8::1]:stack.git`) keeps the colons inside its brackets; the
 /// path starts after the `]:`.
-fn split_scp_remote(url: &str) -> Option<(&str, &str)> {
+pub(crate) fn split_scp_remote(url: &str) -> Option<(&str, &str)> {
     // A user name ends at an `@` that comes before any `:` or `[`.
     let host_start = match url.find(['@', ':', '[']) {
         Some(at) if url.as_bytes()[at] == b'@' => at + 1,
@@ -950,19 +950,21 @@ fn stage_and_replace(
 ) -> Result<()> {
     let path = dir.path().join(name);
     access::make_private(stage).map_err(|e| HachiError::io(stage.path(), e))?;
-    let staged_path = stage.path().join(STAGED_NAME);
-    let mut staged = stage.create_file(STAGED_NAME, true)?;
-    staged
-        .write_all(bytes)
-        .and_then(|()| staged.flush())
-        .map_err(|e| HachiError::io(&staged_path, e))?;
-    keep_access(&original, &staged).map_err(|err| {
-        HachiError::io(
-            &path,
-            io::Error::new(err.kind(), format!("{err}; the file is left unchanged")),
-        )
-    })?;
-    drop((staged, original));
+    {
+        let original_file = original;
+        let staged_path = stage.path().join(STAGED_NAME);
+        let mut staged = stage.create_file(STAGED_NAME, true)?;
+        staged
+            .write_all(bytes)
+            .and_then(|()| staged.flush())
+            .map_err(|e| HachiError::io(&staged_path, e))?;
+        keep_access(&original_file, &staged).map_err(|err| {
+            HachiError::io(
+                &path,
+                io::Error::new(err.kind(), format!("{err}; the file is left unchanged")),
+            )
+        })?;
+    }
     // Checked again right before the rename, so a symlink put there meanwhile is refused cleanly.
     if dir.kind(name)? == Some(EntryKind::Symlink) {
         return Err(symlink_refused(&path));
@@ -973,12 +975,12 @@ fn stage_and_replace(
 /// Write the new entry `name` of `dir` through a temporary file beside it and a rename.
 fn write_new_in(dir: &Dir, name: &str, bytes: &[u8]) -> Result<()> {
     let tmp = temp_name("tmp");
-    let mut file = dir.create_file(&tmp, false)?;
-    let written = file
-        .write_all(bytes)
-        .and_then(|()| file.flush())
-        .map_err(|e| HachiError::io(dir.path().join(&tmp), e));
-    drop(file);
+    let written = {
+        let mut file = dir.create_file(&tmp, false)?;
+        file.write_all(bytes)
+            .and_then(|()| file.flush())
+            .map_err(|e| HachiError::io(dir.path().join(&tmp), e))
+    };
     let renamed = written.and_then(|()| dir.rename(&tmp, dir, name));
     if renamed.is_err() {
         let _ = dir.remove_file(&tmp);
