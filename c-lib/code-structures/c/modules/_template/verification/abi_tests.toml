@@ -27,7 +27,7 @@ one_executable_per_file = true
 bodies = "Every file CMake compiles from this category has one complete, renderable body in [examples]: output_example is c/tests/abi/test_{object}.c (test_core.c), and the keys test_status, test_buffers, test_version and test_layout are the four singleton files of the same name. The set and c/CMakeLists.txt's {C_PREFIX}_ABI_TESTS list are the same five names."
 data_dir = "Only test_core.c creates a live core, so only it reads {PROJECT}_DATA_DIR; CTest provides it a fresh, writable directory through the ENVIRONMENT property (toolchain/cmakelists.toml). A missing variable fails the test; nothing is skipped. The four singleton files need no core and no directory."
 fixtures = "The config fixture (fill_config, init_core) and the detail check (expect_detail) are test_core.c's own: the one file that needs them keeps them. The singleton files build no live core: where they need a refusal they pass a zero-initialised config, which the validator refuses."
-error_detail = "After a refusal that promises a detail, the test reads {c_prefix}_last_error_detail and compares the registry code and the field exactly: VALIDATION_FAILED with the parameter or config field name after INVALID_UTF8, INVALID_CONFIG with the field after a refused config, RUN_NOT_FOUND, CORE_ALREADY_CREATED and SHUT_DOWN with an empty field."
+error_detail = "After a refusal that promises a detail, the test reads {c_prefix}_last_error_detail at once, before a later call on the same thread can overwrite it (after shutdown each refused call is checked, not only the last), and compares the registry code and the field exactly: VALIDATION_FAILED with the parameter or config field name after INVALID_UTF8, INVALID_CONFIG with the field after a refused config, RUN_NOT_FOUND, CORE_ALREADY_CREATED and SHUT_DOWN with an empty field."
 status_sentences = "test_status.c pins the 14 sentences of {c_prefix}_status_message and its fallback verbatim. They are rust-sdk's: the generated test copies them from shared-cabi-presentation's status_message, and the sentences in the example stand for that copy. c-lib never rewords one."
 main = "int main(void) { {C_PREFIX}_RUN(...); return {C_PREFIX}_TEST_EXIT(); }"
 runner = "{C_PREFIX}_RUN(fn) prints the function name and counts its failures"
@@ -99,9 +99,11 @@ output_example = '''/**
  *   with NULL to clear; a NULL core; the setter after shutdown
  * - Log levels: the five {C_PREFIX}_LOG_LEVEL_* values of an on_log record's level, pinned 0..4
  * - Local command: set_language through its status-only prototype, valid and refused
- * - Local read: run_status with NULL pointers and with an unknown run id (NOT_FOUND)
+ * - Local read: run_status with NULL pointers and with an unknown run id (NOT_FOUND); each
+ *   refusal leaves a non-empty sentinel out exactly as it was
  * - Network-backed verb: a refused create_task leaves *out_correlation_id at its 0xAA fill
- * - Error detail: the exact registry code and field after each refusal that promises them
+ * - Error detail: the exact registry code and field after each refusal that promises them,
+ *   read at once, before a later call on the thread can overwrite it
  * - Config: every unconditional string view rejected when it is not valid UTF-8
  *
  * @par Fixtures
@@ -120,7 +122,7 @@ output_example = '''/**
  *
  * Created_on: 23rd-Oct-2026
  * Created_by: Rusty
- * Updated_on: 7th-Dec-2026
+ * Updated_on: 8th-Dec-2026
  * Updated_by: Rusty
  * Reviewed_by: Tech Lead
  * Review_date: N/A
@@ -368,6 +370,7 @@ static void test_local_command(void) {
 }
 
 static void test_run_status_refusals(void) {
+    uint8_t sentinel = 0U;
     {c_prefix}_core_t *core = init_core();
     {c_prefix}_id_t unknown;
     {c_prefix}_buf_t out;
@@ -376,7 +379,9 @@ static void test_run_status_refusals(void) {
         return;
     }
     memset(&unknown, 0x11, sizeof unknown);
-    memset(&out, 0, sizeof out);
+    // A non-empty sentinel, so a refusal that zeroes out to {NULL, 0} fails like any other write.
+    out.ptr = &sentinel;
+    out.len = 1U;
     // A live core: each NULL below is the reason for the refusal, not a NULL handle.
     {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_STATUS_NULL_POINTER,
                              {c_prefix}_core_run_status(core, NULL, &out));
@@ -387,9 +392,10 @@ static void test_run_status_refusals(void) {
     // A well-formed id no run has: NOT_FOUND needs no device and no backend.
     {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_STATUS_NOT_FOUND,
                              {c_prefix}_core_run_status(core, &unknown, &out));
-    {C_PREFIX}_ASSERT_NULL(out.ptr);
-    {C_PREFIX}_ASSERT_EQ_SIZE(0U, out.len);
     expect_detail("RUN_NOT_FOUND", "");
+    // No refusal above wrote the out: it still holds the sentinel.
+    {C_PREFIX}_ASSERT_TRUE(out.ptr == &sentinel);
+    {C_PREFIX}_ASSERT_EQ_SIZE(1U, out.len);
     {c_prefix}_core_free(core);
 }
 
@@ -449,14 +455,19 @@ static void test_after_shutdown(void) {
     {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_STATUS_NULL_POINTER, {c_prefix}_core_shutdown(NULL));
     {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_STATUS_OK, {c_prefix}_core_shutdown(core));
 
-    // Every other status-returning call answers SHUT_DOWN, the callback setter included.
+    // Every other status-returning call answers SHUT_DOWN, the callback setter included. Each
+    // detail is read at once: the next refusal on this thread overwrites it.
     {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_STATUS_SHUT_DOWN,
                              {c_prefix}_core_run_status(core, &id, &out));
+    expect_detail("SHUT_DOWN", "");
     {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_STATUS_SHUT_DOWN,
                              {c_prefix}_core_create_task(core, request, &correlation));
+    expect_detail("SHUT_DOWN", "");
     {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_STATUS_SHUT_DOWN, {c_prefix}_core_set_language(core, tag));
+    expect_detail("SHUT_DOWN", "");
     {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_STATUS_SHUT_DOWN,
                              {c_prefix}_core_set_callbacks(core, &callbacks));
+    expect_detail("SHUT_DOWN", "");
     {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_STATUS_SHUT_DOWN,
                              {c_prefix}_core_set_callbacks(core, NULL));
     expect_detail("SHUT_DOWN", "");
@@ -986,7 +997,8 @@ check = """
 ✅ Only the @file block is present; static tests and main carry no item block?
 ✅ Includes: <{project}_core.h>, "{c_prefix}_test.h", then system headers; no <assert.h>, no <dlfcn.h>?
 ✅ NULL_POINTER on every pointer parameter, INVALID_UTF8 on every view, SHUT_DOWN after shutdown (the callback setter included)?
-✅ The exact error detail (registry code and field) after INVALID_UTF8, the unknown run, the second live core and SHUT_DOWN?
+✅ The exact error detail (registry code and field) after INVALID_UTF8, the unknown run, the second live core and every SHUT_DOWN refusal, each read at once before the next call can overwrite it?
+✅ A refused run_status leaves a non-empty sentinel _buf_t out exactly as it was, so a refusal that zeroes it to {NULL, 0} fails?
 ✅ Every callback-table shape installed: all five members, NULL members, an empty table, a NULL table?
 ✅ A local command called through its status-only prototype; NOT_FOUND from an unknown run id?
 ✅ test_core.c pins the five {C_PREFIX}_LOG_LEVEL_* values 0..4 and test_version.c pins {C_PREFIX}_ABI_VERSION at 2?
