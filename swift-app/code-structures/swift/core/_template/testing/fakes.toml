@@ -54,22 +54,29 @@ body = """
 @MainActor
 public final class FakePreferencesRepository: PreferencesRepository {
     public private(set) var stored: AppPreferences
-    public let preferences: AsyncStream<AppPreferences>
     public var onboardingCompleted: Bool { stored.onboardingCompleted }
+    public var deviceCredentialEnabled: Bool { stored.deviceCredentialEnabled }
 
-    private var continuation: AsyncStream<AppPreferences>.Continuation
+    private var subscribers: [UUID: AsyncStream<AppPreferences>.Continuation] = [:]
     private var failure: Error?
     private(set) var writeCount: Int = 0
 
-    public init(stored: AppPreferences = .init()) {
-        self.stored = stored
+    public var preferences: AsyncStream<AppPreferences> {
         let (stream, continuation) = AsyncStream.makeStream(
             of: AppPreferences.self,
             bufferingPolicy: .bufferingNewest(1)
         )
-        self.preferences = stream
-        self.continuation = continuation
-        continuation.yield(stored)
+        let id = UUID()
+        subscribers[id] = continuation
+        continuation.onTermination = { [weak self] _ in
+            Task { @MainActor in self?.subscribers[id] = nil }
+        }
+        for subscriber in subscribers.values { subscriber.yield(stored) }
+        return stream
+    }
+
+    public init(stored: AppPreferences = .init()) {
+        self.stored = stored
     }
 
     public func failNextWith(_ error: Error) { failure = error }
@@ -85,9 +92,10 @@ public final class FakePreferencesRepository: PreferencesRepository {
             themeMode: mode,
             onboardingCompleted: stored.onboardingCompleted,
             hapticsEnabled: stored.hapticsEnabled,
-            lastTopLevelDestination: stored.lastTopLevelDestination
+            lastTopLevelDestination: stored.lastTopLevelDestination,
+            deviceCredentialEnabled: stored.deviceCredentialEnabled
         )
-        continuation.yield(stored)
+        for subscriber in subscribers.values { subscriber.yield(stored) }
     }
 }
 """
@@ -290,7 +298,7 @@ silencing the checker.
 [properties]
 visibility = "public"
 state = "private(set) var stored: AppPreferences; readable by a test, writable only through the port"
-stream = "let preferences: AsyncStream<AppPreferences>, created once with .bufferingNewest(1)"
+stream = "var preferences: AsyncStream<AppPreferences>: a new .bufferingNewest(1) stream per read, seeded with the stored model, its continuation removed when the consumer stops"
 failure = "private var failure: Error?; armed by failNextWith and cleared by the next call"
 calls = "private(set) var writeCount: Int, the one extra assertion surface"
 mock = "no property returns a canned model that the port does not expose; a test uses a fixture for that"
@@ -304,7 +312,7 @@ a write; it is `private(set)` so the only way to change it is the port's setter.
 
 switch = "failNextWith clears itself"
 [methods]
-constructor = "init(stored:) with the launch defaults; the stream and continuation are built once"
+constructor = "init(stored:) with the launch defaults; each read of preferences builds its own stream and continuation"
 constructor_pattern = "one optional initial model, defaulted; a test that needs a seeded value passes it"
 
 [[methods.common]]
@@ -423,7 +431,7 @@ not ask for a second copy. A method that only exists on one fake says so in its 
 responsibility = "an in-memory implementation of one app port, with deterministic switches"
 collaborators = "the port it implements, the model it stores and the test or preview that constructs it"
 forbidden = "product logic, a delay, a random value, real I/O, a second copy of an SDK surface fake"
-state = "the stored model, one AsyncStream continuation and at most one armed failure"
+state = "the stored model, the live subscribers' continuations and at most one armed failure"
 error_handling = "failNextWith throws the armed error on the next call and clears it; no other path throws"
 test_double = "itself: a fake is the double, and a test never mocks a fake"
 
@@ -461,17 +469,21 @@ output_example = """
 // ## Provides
 // - `FakePreferencesRepository`: the preferences port, its stream and the failure switch
 //
+// ## Related Files
+// - `folder-structures/testing/fakes.toml`: the folder rule that places this file
+// - `comment-structures/core/_template/testing/fakes/`: the comment schema of its declarations
+//
+// ## Architecture Layer: Testing
+// ## Bounded Context: preferences
+// ## Swift Package: {Project}CoreTesting
+// ## Team: AI Developer
+//
 // ## Conformances
 // - `PreferencesRepository`: the app's preference port
 //
 // ## Switches
 // - `failNextWith(_:)`: arms one error for the next setter and clears it
 // - `reset()`: returns the model to its initial value and clears the records
-//
-// ## Architecture Layer: Testing
-// ## Bounded Context: preferences
-// ## Swift Package: {Project}CoreTesting
-// ## Team: AI Developer
 //
 // Created_on: 31st-Oct-2026
 // Created_by: Rusty
@@ -505,16 +517,31 @@ public final class FakePreferencesRepository: PreferencesRepository {
     /// The model after the last successful setter.
     public private(set) var stored: AppPreferences
 
-    /// The port's stream; the initial model is already buffered.
-    public let preferences: AsyncStream<AppPreferences>
+    /// A new subscription per read, seeded with the stored model like the live repository.
+    public var preferences: AsyncStream<AppPreferences> {
+        let (stream, continuation) = AsyncStream.makeStream(
+            of: AppPreferences.self,
+            bufferingPolicy: .bufferingNewest(1)
+        )
+        let id = UUID()
+        subscribers[id] = continuation
+        continuation.onTermination = { [weak self] _ in
+            Task { @MainActor in self?.subscribers[id] = nil }
+        }
+        for subscriber in subscribers.values { subscriber.yield(stored) }
+        return stream
+    }
 
     /// The synchronous launch-time read of whether onboarding has finished.
     public var onboardingCompleted: Bool { stored.onboardingCompleted }
 
+    /// The synchronous read of the user's device-credential choice.
+    public var deviceCredentialEnabled: Bool { stored.deviceCredentialEnabled }
+
     /// The number of setter calls, including the ones that failed.
     public private(set) var writeCount = 0
 
-    private var continuation: AsyncStream<AppPreferences>.Continuation
+    private var subscribers: [UUID: AsyncStream<AppPreferences>.Continuation] = [:]
     private var failure: Error?
     private let initial: AppPreferences
 
@@ -534,13 +561,6 @@ public final class FakePreferencesRepository: PreferencesRepository {
     public init(stored: AppPreferences = .init()) {
         self.stored = stored
         self.initial = stored
-        let (stream, continuation) = AsyncStream.makeStream(
-            of: AppPreferences.self,
-            bufferingPolicy: .bufferingNewest(1)
-        )
-        self.preferences = stream
-        self.continuation = continuation
-        continuation.yield(stored)
     }
 
     /// Arms one error for the next setter call, then clears itself.
@@ -580,9 +600,10 @@ public final class FakePreferencesRepository: PreferencesRepository {
             themeMode: mode,
             onboardingCompleted: stored.onboardingCompleted,
             hapticsEnabled: stored.hapticsEnabled,
-            lastTopLevelDestination: stored.lastTopLevelDestination
+            lastTopLevelDestination: stored.lastTopLevelDestination,
+            deviceCredentialEnabled: stored.deviceCredentialEnabled
         )
-        continuation.yield(stored)
+        for subscriber in subscribers.values { subscriber.yield(stored) }
     }
 
     /// Stores whether onboarding completed and yields the new model.
@@ -605,9 +626,10 @@ public final class FakePreferencesRepository: PreferencesRepository {
             themeMode: stored.themeMode,
             onboardingCompleted: completed,
             hapticsEnabled: stored.hapticsEnabled,
-            lastTopLevelDestination: stored.lastTopLevelDestination
+            lastTopLevelDestination: stored.lastTopLevelDestination,
+            deviceCredentialEnabled: stored.deviceCredentialEnabled
         )
-        continuation.yield(stored)
+        for subscriber in subscribers.values { subscriber.yield(stored) }
     }
 
     /// Stores the haptics preference and yields the new model.
@@ -630,9 +652,10 @@ public final class FakePreferencesRepository: PreferencesRepository {
             themeMode: stored.themeMode,
             onboardingCompleted: stored.onboardingCompleted,
             hapticsEnabled: enabled,
-            lastTopLevelDestination: stored.lastTopLevelDestination
+            lastTopLevelDestination: stored.lastTopLevelDestination,
+            deviceCredentialEnabled: stored.deviceCredentialEnabled
         )
-        continuation.yield(stored)
+        for subscriber in subscribers.values { subscriber.yield(stored) }
     }
 
     /// Stores the last top-level destination and yields the new model.
@@ -655,9 +678,36 @@ public final class FakePreferencesRepository: PreferencesRepository {
             themeMode: stored.themeMode,
             onboardingCompleted: stored.onboardingCompleted,
             hapticsEnabled: stored.hapticsEnabled,
-            lastTopLevelDestination: destination
+            lastTopLevelDestination: destination,
+            deviceCredentialEnabled: stored.deviceCredentialEnabled
         )
-        continuation.yield(stored)
+        for subscriber in subscribers.values { subscriber.yield(stored) }
+    }
+
+    /// Stores the device-credential choice and yields the new model.
+    ///
+    /// Parameters:
+    /// - `enabled`: whether every sign-off asks for the device credential.
+    ///
+    /// Created_on: 8th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    public func setDeviceCredentialEnabled(_ enabled: Bool) async {
+        guard !Task.isCancelled else { return }
+        guard apply() else { return }
+        stored = AppPreferences(
+            themeMode: stored.themeMode,
+            onboardingCompleted: stored.onboardingCompleted,
+            hapticsEnabled: stored.hapticsEnabled,
+            lastTopLevelDestination: stored.lastTopLevelDestination,
+            deviceCredentialEnabled: enabled
+        )
+        for subscriber in subscribers.values { subscriber.yield(stored) }
     }
 
     /// Clears the records and returns the model to the value passed to `init`.
@@ -674,7 +724,7 @@ public final class FakePreferencesRepository: PreferencesRepository {
         stored = initial
         writeCount = 0
         failure = nil
-        continuation.yield(stored)
+        for subscriber in subscribers.values { subscriber.yield(stored) }
     }
 
     /// Counts the call and consumes an armed failure.
@@ -699,8 +749,19 @@ public final class FakePreferencesRepository: PreferencesRepository {
 
 // {Project}CoreTesting/Sources/{Project}CoreTesting/Fakes/FakeClock.swift
 // # FakeClock.swift
+// Declares `FakeClock` for {Project}CoreTesting: a fixed clock a test moves by hand.
 //
+// ## Provides
+// - `FakeClock`: a fixed clock a test moves by hand
+//
+// ## Related Files
+// - `folder-structures/testing/fakes.toml`: the folder rule that places this file
+// - `comment-structures/core/_template/testing/fakes/`: the comment schema of its declarations
+//
+// ## Architecture Layer: Testing
+// ## Bounded Context: test support
 // ## Swift Package: {Project}CoreTesting
+// ## Team: AI Developer
 //
 // Created_on: 31st-Oct-2026
 // Created_by: Rusty
@@ -813,6 +874,10 @@ code = """
 // ## Provides
 // - `FakeApprovalsSurface`: the app surface fake
 //
+// ## Related Files
+// - `folder-structures/testing/fakes.toml`: the folder rule that places this file
+// - `comment-structures/core/_template/testing/fakes/`: the comment schema of its declarations
+//
 // ## Architecture Layer: Testing
 // ## Bounded Context: test support
 // ## Swift Package: {Project}CoreTesting
@@ -830,6 +895,7 @@ code = """
 import Foundation
 import struct os.OSAllocatedUnfairLock
 import {Project}CoreCommon
+import {Project}CoreSurface
 import {Project}Sdk
 import {Project}SdkKernel
 @_exported import {Project}SdkTestingSurfaces

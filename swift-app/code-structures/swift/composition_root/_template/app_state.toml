@@ -54,11 +54,13 @@ final class AppState {
     private(set) var gate: AppGate = .loading
     private(set) var preferences: AppPreferences
     private(set) var pendingRoute: AppRoute?
-    var selectedTab: TopLevelDestination = .loans
+    private(set) var selectedTab: TopLevelDestination = .loans
+    private(set) var onboardingPath: [OnboardingDestination] = []
 
     private let dependencies: AppDependencies
     private var isObserving = false
     private var hasPreferences = false
+    private var hasChosenTab = false
     private var sdkGate: AppGate = .loading
     private var updateGate: AppGate = .ready
     private var signInRequired = false
@@ -74,9 +76,10 @@ final class AppState {
         isObserving = true
         defer { isObserving = false }
         async let sdk: Void = dependencies.sdkState.observe { self.apply(sdkState: $0) }
+        async let events: Void = dependencies.events.observe { self.apply(event: $0) }
         async let routes: Void = observeRoutes()
         await observePreferences()
-        _ = await (sdk, routes)
+        _ = await (sdk, events, routes)
     }
 
     private func observeRoutes() async {
@@ -89,10 +92,22 @@ final class AppState {
 
     private func observePreferences() async {
         for await preferences in dependencies.preferences.preferences {
+            guard !Task.isCancelled else { return }
+            if !hasPreferences, !hasChosenTab {
+                selectedTab = preferences.lastTopLevelDestination
+            }
             self.preferences = preferences
             self.hasPreferences = true
             recomputeGate()
         }
+    }
+
+    func selectTab(_ tab: TopLevelDestination) {
+        hasChosenTab = true
+        path = []
+        guard tab != selectedTab else { return }
+        selectedTab = tab
+        Task { await dependencies.preferences.setLastTopLevelDestination(tab) }
     }
 
     func open(_ route: AppRoute) {
@@ -332,6 +347,10 @@ output_example = """
 // - `AppState`: the shell's one observable store
 // - `open(_:)`, `handleNotification(_:)`, `consumePendingRoute()`: the navigation surface
 //
+// ## Related Files
+// - `folder-structures/composition_root/app_shell.toml`: the folder rule that places this file
+// - `comment-structures/composition_root/`: the comment schema of its declarations
+//
 // ## Architecture Layer: Composition root
 // ## Bounded Context: application
 // ## Swift Package: {Project}AppShell
@@ -389,8 +408,8 @@ final class AppState {
     /// The route a notification opened, waiting for the shell.
     private(set) var pendingRoute: AppRoute?
 
-    /// The selected tab; the one property a tab control binds.
-    var selectedTab: TopLevelDestination = .loans
+    /// The selected tab: restored from the first preference value, changed through `selectTab`.
+    private(set) var selectedTab: TopLevelDestination = .loans
 
     /// The onboarding stack the first-run flow drives; empty once the flow finishes.
     private(set) var onboardingPath: [OnboardingDestination] = []
@@ -401,6 +420,7 @@ final class AppState {
     private let dependencies: AppDependencies
     private var isObserving = false
     private var hasPreferences = false
+    private var hasChosenTab = false
     private var sdkGate: AppGate = .loading
     private var updateGate: AppGate = .ready
     private var signInRequired = false
@@ -424,8 +444,8 @@ final class AppState {
         self.preferences = .init()
     }
 
-    /// Collects the preference stream for the gate. The SDK and event streams follow the same
-    /// shape.
+    /// The shell's one long-lived observer: the SDK state, the SDK's connectivity events, the
+    /// notification routes and the preference stream, each applied on the main actor.
     ///
     /// Created_on: 31st-Oct-2026
     /// Created_by: Rusty
@@ -440,9 +460,10 @@ final class AppState {
         isObserving = true
         defer { isObserving = false }
         async let sdk: Void = dependencies.sdkState.observe { self.apply(sdkState: $0) }
+        async let events: Void = dependencies.events.observe { self.apply(event: $0) }
         async let routes: Void = observeRoutes()
         await observePreferences()
-        _ = await (sdk, routes)
+        _ = await (sdk, events, routes)
     }
 
     private func observeRoutes() async {
@@ -456,6 +477,10 @@ final class AppState {
     private func observePreferences() async {
         for await preferences in dependencies.preferences.preferences {
             guard !Task.isCancelled else { return }
+            // The first value restores the last tab, unless a launch already chose one.
+            if !hasPreferences, !hasChosenTab {
+                selectedTab = preferences.lastTopLevelDestination
+            }
             self.preferences = preferences
             self.hasPreferences = true
             recomputeGate()
@@ -541,7 +566,8 @@ final class AppState {
         onboardingPath = newPath
     }
 
-    /// Switches to a top-level tab and resets the navigation stack to that tab's root.
+    /// Switches to a top-level tab, resets the navigation stack to that tab's root and stores
+    /// the tab once, so the next launch restores it.
     ///
     /// Parameters:
     /// - `tab`: The top-level destination to select.
@@ -555,8 +581,11 @@ final class AppState {
     /// Domain_expert: iOS Platform Lead
     /// Related_tickets: N/A
     func selectTab(_ tab: TopLevelDestination) {
-        selectedTab = tab
+        hasChosenTab = true
         path = []
+        guard tab != selectedTab else { return }
+        selectedTab = tab
+        Task { await dependencies.preferences.setLastTopLevelDestination(tab) }
     }
 
     /// Stores the route a notification opened until the shell is active.
@@ -669,25 +698,25 @@ final class AppState {
 
     func requireSignIn() {
         signInRequired = true
+        {Project}AppDelegate.watchRelay?.signedOut(at: Date())
         recomputeGate()
     }
 
-    /// The callbacks the onboarding destination builder needs; the shell supplies them.
+    /// The callbacks the onboarding destination builder needs: each step is pushed onto the
+    /// shell's onboarding stack, and a verified code marks onboarding complete and clears the
+    /// sign-in requirement, which moves the gate to the tabs.
     var onboardingCallbacks: OnboardingCallbacks {
-        OnboardingCallbacks {
-            Task {
-                await self.dependencies.preferences.setOnboardingCompleted(true)
-                self.signInRequired = false
-                self.recomputeGate()
+        OnboardingCallbacks(
+            onNavigate: { self.onboardingPath.append($0) },
+            onFinished: {
+                Task {
+                    await self.dependencies.preferences.setOnboardingCompleted(true)
+                    self.signInRequired = false
+                    self.onboardingPath = []
+                    self.recomputeGate()
+                }
             }
-        }
-    }
-
-    /// The SDK and connectivity events the shell observes for the gates.
-    var events: AsyncStream<AppEvent> {
-        AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
-            continuation.finish()
-        }
+        )
     }
 
     /// Re-reads the SDK state once when the scene becomes active.
@@ -704,7 +733,8 @@ final class AppState {
         await recheck()
     }
 
-    /// Drops the transient values a background app must not keep.
+    /// Drops the transient values a background app must not keep; the scene calls it on
+    /// `.background`, and the long-lived observer keeps running.
     ///
     /// Created_on: 31st-Oct-2026
     /// Created_by: Rusty

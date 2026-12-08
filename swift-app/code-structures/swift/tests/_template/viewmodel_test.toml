@@ -48,7 +48,8 @@ struct {Screen}ViewModelTests {
         let model = {Screen}ViewModel(
             circulation: circulation,
             messages: {Feature}ErrorMessages(shared: .live),
-            logger: RecordingLogger()
+            logger: RecordingLogger(),
+            credential: DeviceCredentialGate { _ in true }
         )
         try await model.load(id: pending.approvalId)
         try await model.onEvent(.reviewAcknowledged)
@@ -118,6 +119,11 @@ output_example = """
 // ## Provides
 // - `RenewalDetailViewModelTests`: the model's one suite
 //
+// ## Related Files
+// - `folder-structures/testing/viewmodel_tests.toml`: the folder rule that places this file
+// - `comment-structures/features/_template/presentation/viewmodels/`: the comment schema of its
+//   declarations
+//
 // ## Architecture Layer: Testing
 // ## Bounded Context: renewals
 // ## Swift Package: {Project}FeatureRenewalsTests
@@ -133,6 +139,7 @@ output_example = """
 // Related_tickets: N/A
 //
 import Testing
+import {Project}CoreSurface
 import {Project}CoreTesting
 import {Project}Sdk
 @testable import {Project}FeatureRenewals
@@ -148,7 +155,8 @@ struct RenewalDetailViewModelTests {
         let model = RenewalDetailViewModel(
             detail: RenewalDetailSource(circulation: circulation, read: circulation.review),
             messages: RenewalsErrorMessages(shared: .live),
-            logger: RecordingLogger()
+            logger: RecordingLogger(),
+            credential: DeviceCredentialGate { _ in true }
         )
         try await model.load(id: pending.approvalId)
         try await model.onEvent(.reviewAcknowledged)
@@ -163,6 +171,8 @@ model = "the view model built with FakeApprovalsSurface, a fixture mapper and a 
 surface = "the app's FakeApprovalsSurface through {Project}CoreTesting; `failNext(with:)` drives an error path"
 effects = "an EffectRecorder collecting the model's AsyncStream into an array"
 state = "a fixture state passed directly when the test does not exercise a transition"
+credential = "a DeviceCredentialGate with a fixed answer; a unit test never reaches the live LocalAuthentication gate"
+ordering = "a source built from read and decide closures holds a call on an AsyncStream gate, so a stale load, a late receipt and an uncertain commit run in a fixed order without a sleep"
 
 [assertions]
 one_call = "#expect(surface.approveCalls == 1)"
@@ -173,7 +183,22 @@ no_sleep = "await effects.next() waits on the stream; a sleep is a finding"
 
 [full_example]
 code = '''
-// # Viewmodel Test
+//
+// # Renewal Detail View Model Tests
+// Given/when/then tests of the renewal sign-off model over the app's approval fake.
+//
+// ## Provides
+// - `RenewalDetailViewModelTests`: decision, retry, terminal, cancellation, stale-load, checkout,
+//   sign-in, uncertain-commit and device-credential cases of RenewalDetailViewModel
+//
+// ## Related Files
+// - `Sources/{Project}FeatureRenewals/ViewModels/RenewalDetailViewModel.swift`: the subject
+// - `Sources/{Project}CoreTesting/Fakes/FakeApprovalsSurface.swift`: the approval fake
+//
+// ## Architecture Layer: Presentation
+// ## Bounded Context: approvals
+// ## Swift Package: {Project}FeatureRenewalsTests
+// ## Team: AI Developer
 //
 // Created_on: 31st-Oct-2026
 // Created_by: Rusty
@@ -184,7 +209,9 @@ code = '''
 // Domain_expert: iOS Platform Lead
 // Related_tickets: N/A
 //
+import Foundation
 import Testing
+import {Project}CoreSurface
 import {Project}CoreTesting
 import {Project}Sdk
 @testable import {Project}FeatureRenewals
@@ -192,7 +219,7 @@ import {Project}Sdk
 @MainActor
 @Suite("RenewalDetailViewModel")
 struct RenewalDetailViewModelTests {
-    @Test("given a reviewed approval when approve is confirmed then the state is submitted")
+    @Test("given a reviewed approval when approve is confirmed then the state is decided")
     func approveCallsTheSurfaceOnce() async throws {
         let surface = FakeApprovalsSurface()
         let pending = RenewalFixtures.pending()
@@ -203,6 +230,7 @@ struct RenewalDetailViewModelTests {
         try await model.onEvent(.approveConfirmed)
         #expect(surface.approveCalls == 1)
         #expect(surface.approvedApprovals == [pending.approvalId])
+        #expect(model.state == .alreadyDecided)
     }
 
     @Test("given an unreviewed renewal when approve is confirmed then the surface is not called")
@@ -255,13 +283,212 @@ struct RenewalDetailViewModelTests {
         #expect(await effects.next() == nil)
     }
 
-    private func makeModel(surface: FakeApprovalsSurface) -> RenewalDetailViewModel {
-        RenewalDetailViewModel(
+    @Test("given an older load that completes after a newer one then the newer review stays")
+    func staleLoadIsDropped() async throws {
+        let older = RenewalFixtures.pending(id: ApprovalId(rawValue: "renewal_old")!)
+        let newer = RenewalFixtures.pending(id: ApprovalId(rawValue: "renewal_new")!)
+        let (started, markStarted) = AsyncStream<Void>.makeStream()
+        let (release, releaseOlder) = AsyncStream<Void>.makeStream()
+        let source = RenewalDetailSource(
+            read: { id in
+                guard id == older.approvalId else {
+                    return (newer.kind, newer.amount, newer.requestedAt)
+                }
+                markStarted.yield()
+                for await _ in release { break }
+                return (older.kind, older.amount, older.requestedAt)
+            },
+            decide: { _, _ in (Fixtures.correlationId, nil) }
+        )
+        let model = makeModel(detail: source)
+        let olderLoad = Task { try await model.load(id: older.approvalId) }
+        for await _ in started { break }
+        try await model.load(id: newer.approvalId)
+        releaseOlder.yield()
+        try await olderLoad.value
+        guard case .content(let renewal) = model.state else {
+            Issue.record("expected the newer review, got \(model.state)")
+            return
+        }
+        #expect(renewal.id == newer.approvalId)
+    }
+
+    @Test("given a decision with a checkout handoff then the detail is decided before checkout")
+    func checkoutFollowsADecidedState() async throws {
+        let pending = RenewalFixtures.pending()
+        let handoff = try CheckoutHandoff(
+            url: URL(string: "https://checkout.example.org/pay/renewal_1"),
+            paymentUri: nil,
+            expectedOrigin: "https://checkout.example.org",
+            expectedPackage: nil,
+            taskId: nil
+        )
+        let source = RenewalDetailSource(
+            read: { _ in (pending.kind, pending.amount, pending.requestedAt) },
+            decide: { _, _ in (Fixtures.correlationId, handoff) }
+        )
+        let model = makeModel(detail: source)
+        let effects = EffectRecorder(model.effects)
+        try await model.load(id: pending.approvalId)
+        try await model.onEvent(.reviewAcknowledged)
+        try await model.onEvent(.approveConfirmed)
+        #expect(model.state == .alreadyDecided)
+        #expect(await effects.next() == .openCheckout(handoff))
+    }
+
+    @Test("given an ended session then sign-in is requested and no retry is offered",
+          arguments: [ErrorCodes.unauthenticated, ErrorCodes.tokenExpired])
+    func sessionEndAsksForSignIn(code: ErrorCode) async throws {
+        let surface = FakeApprovalsSurface()
+        let pending = RenewalFixtures.pending()
+        surface.failNext(with: SdkError.codeRefused(code: code))
+        let signIn = CallRecorder()
+        let model = makeModel(surface: surface, onSignInRequired: { signIn.calls += 1 })
+        try await model.load(id: pending.approvalId)
+        #expect(signIn.calls == 1)
+        #expect(model.state.isRetryable == false)
+    }
+
+    @Test("given a committed decision whose receipt arrives after cancellation then it holds")
+    func receiptAfterCancellationIsKept() async throws {
+        let surface = FakeApprovalsSurface()
+        let pending = RenewalFixtures.pending()
+        let (started, markStarted) = AsyncStream<Void>.makeStream()
+        let (release, deliver) = AsyncStream<Void>.makeStream()
+        let source = RenewalDetailSource(
+            read: { _ in (pending.kind, pending.amount, pending.requestedAt) },
+            decide: { id, _ in
+                let receipt = try await surface.approveStep(id)
+                markStarted.yield()
+                for await _ in release { break }
+                return (receipt.correlationId, receipt.handoff)
+            }
+        )
+        let model = makeModel(detail: source)
+        try await model.load(id: pending.approvalId)
+        try await model.onEvent(.reviewAcknowledged)
+        let approval = Task { try await model.onEvent(.approveConfirmed) }
+        for await _ in started { break }
+        approval.cancel()
+        deliver.yield()
+        _ = await approval.result
+        #expect(model.state == .alreadyDecided)
+        try await model.onEvent(.approveConfirmed)
+        #expect(surface.approveCalls == 1)
+    }
+
+    @Test("given an uncertain decision failure when the approval is gone then it is decided")
+    func uncertainFailureRereadsBeforeEnabling() async throws {
+        let surface = FakeApprovalsSurface()
+        let pending = RenewalFixtures.pending()
+        surface.succeedNext(with: pending)
+        let source = RenewalDetailSource(
+            read: surface.review,
+            decide: { _, _ in
+                surface.nextApprovals = []
+                throw SdkError.unavailable(code: ErrorCodes.rateLimited)
+            }
+        )
+        let model = makeModel(detail: source)
+        try await model.load(id: pending.approvalId)
+        try await model.onEvent(.reviewAcknowledged)
+        try await model.onEvent(.approveConfirmed)
+        #expect(model.state == .alreadyDecided)
+    }
+
+    @Test("given a priced approval when the credential fails then the hold falls back")
+    func failedCredentialFallsBackToTheHold() async throws {
+        let surface = FakeApprovalsSurface()
+        let pending = RenewalFixtures.pending()
+        surface.succeedNext(with: pending)
+        let model = makeModel(surface: surface, credential: DeviceCredentialGate { _ in false })
+        try await model.load(id: pending.approvalId)
+        try await model.onEvent(.reviewAcknowledged)
+        try await model.onEvent(.approveConfirmed)
+        #expect(surface.approveCalls == 0)
+        guard case .content(let renewal) = model.state else {
+            Issue.record("expected the review with its fallback notice, got \(model.state)")
+            return
+        }
+        #expect(renewal.credentialFallback)
+        try await model.onEvent(.approveConfirmed)
+        #expect(surface.approveCalls == 1)
+    }
+
+    @Test("given an unpriced approval then the credential is asked only when the user opted in",
+          arguments: [true, false])
+    func optInDecidesTheCredential(optedIn: Bool) async throws {
+        let pending = RenewalFixtures.pending()
+        let asks = CallRecorder()
+        let source = RenewalDetailSource(
+            read: { _ in (pending.kind, nil, pending.requestedAt) },
+            decide: { _, _ in (Fixtures.correlationId, nil) }
+        )
+        let model = makeModel(
+            detail: source,
+            credential: DeviceCredentialGate { _ in
+                asks.calls += 1
+                return true
+            },
+            userRequiresCredential: optedIn
+        )
+        try await model.load(id: pending.approvalId)
+        try await model.onEvent(.reviewAcknowledged)
+        try await model.onEvent(.approveConfirmed)
+        #expect(asks.calls == (optedIn ? 1 : 0))
+        #expect(model.state == .alreadyDecided)
+    }
+
+    @Test("given a replaced effect observer then the next decision reaches the new observer")
+    func effectsReachTheReplacementObserver() async throws {
+        let surface = FakeApprovalsSurface()
+        let pending = RenewalFixtures.pending()
+        surface.succeedNext(with: pending)
+        let model = makeModel(surface: surface)
+        let firstObserver = Task { for await _ in model.effects {} }
+        firstObserver.cancel()
+        await firstObserver.value
+        let effects = EffectRecorder(model.effects)
+        try await model.load(id: pending.approvalId)
+        try await model.onEvent(.reviewAcknowledged)
+        try await model.onEvent(.approveConfirmed)
+        #expect(await effects.next() == .dismiss)
+    }
+
+    private func makeModel(
+        surface: FakeApprovalsSurface,
+        credential: DeviceCredentialGate = DeviceCredentialGate { _ in true },
+        onSignInRequired: @escaping @MainActor @Sendable () -> Void = {}
+    ) -> RenewalDetailViewModel {
+        makeModel(
             detail: RenewalDetailSource(circulation: surface, read: surface.review),
-            messages: RenewalsErrorMessages(shared: .live),
-            logger: RecordingLogger()
+            credential: credential,
+            onSignInRequired: onSignInRequired
         )
     }
+
+    private func makeModel(
+        detail: RenewalDetailSource,
+        credential: DeviceCredentialGate = DeviceCredentialGate { _ in true },
+        userRequiresCredential: Bool = false,
+        onSignInRequired: @escaping @MainActor @Sendable () -> Void = {}
+    ) -> RenewalDetailViewModel {
+        RenewalDetailViewModel(
+            detail: detail,
+            messages: RenewalsErrorMessages(shared: .live),
+            logger: RecordingLogger(),
+            credential: credential,
+            userRequiresCredential: { userRequiresCredential },
+            onSignInRequired: onSignInRequired
+        )
+    }
+}
+
+/// Counts the calls a test's callback received.
+@MainActor
+private final class CallRecorder {
+    /// The number of calls so far.
+    var calls = 0
 }
 '''
 

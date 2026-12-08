@@ -44,11 +44,27 @@ body = """
 @MainActor
 public final class UserDefaultsPreferencesRepository: PreferencesRepository {
     private let defaults: UserDefaults
-    private let continuation: AsyncStream<AppPreferences>.Continuation
-    public let preferences: AsyncStream<AppPreferences>
+    private var subscribers: [UUID: AsyncStream<AppPreferences>.Continuation] = [:]
+
+    public var preferences: AsyncStream<AppPreferences> {
+        let (stream, continuation) = AsyncStream.makeStream(
+            of: AppPreferences.self,
+            bufferingPolicy: .bufferingNewest(1),
+        )
+        let id = UUID()
+        subscribers[id] = continuation
+        continuation.onTermination = { [weak self] _ in
+            Task { @MainActor in self?.subscribers[id] = nil }
+        }
+        continuation.yield(current())
+        return stream
+    }
 
     /// The current first-run flag, read from the freshly mapped model.
     public var onboardingCompleted: Bool { current().onboardingCompleted }
+
+    /// The user's device-credential choice, read from the freshly mapped model.
+    public var deviceCredentialEnabled: Bool { current().deviceCredentialEnabled }
 
     /// Whether the suite holds the key at all; a test asserts a fresh suite has none.
     ///
@@ -66,22 +82,65 @@ public final class UserDefaultsPreferencesRepository: PreferencesRepository {
 
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        (preferences, continuation) = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(1))
-        continuation.yield(current())
     }
 
     public func setThemeMode(_ mode: ThemeMode) async {
+        guard !Task.isCancelled else { return }
         defaults.set(mode.rawValue, forKey: PreferenceKeys.themeMode)
-        continuation.yield(current())
+        publish()
+    }
+
+    public func setOnboardingCompleted(_ completed: Bool) async {
+        guard !Task.isCancelled else { return }
+        defaults.set(completed, forKey: PreferenceKeys.onboardingCompleted)
+        publish()
+    }
+
+    public func setHapticsEnabled(_ enabled: Bool) async {
+        guard !Task.isCancelled else { return }
+        defaults.set(enabled, forKey: PreferenceKeys.hapticsEnabled)
+        publish()
+    }
+
+    public func setLastTopLevelDestination(_ destination: TopLevelDestination) async {
+        guard !Task.isCancelled else { return }
+        defaults.set(destination.rawValue, forKey: PreferenceKeys.lastTopLevelDestination)
+        publish()
+    }
+
+    public func setDeviceCredentialEnabled(_ enabled: Bool) async {
+        guard !Task.isCancelled else { return }
+        defaults.set(enabled, forKey: PreferenceKeys.deviceCredentialEnabled)
+        publish()
+    }
+
+    public func current() -> AppPreferences {
+        AppPreferences(
+            themeMode: ThemeMode(rawValue: defaults.string(forKey: PreferenceKeys.themeMode) ?? "")
+                ?? .system,
+            onboardingCompleted: defaults.bool(forKey: PreferenceKeys.onboardingCompleted),
+            hapticsEnabled: defaults.object(forKey: PreferenceKeys.hapticsEnabled) as? Bool ?? true,
+            lastTopLevelDestination: TopLevelDestination(
+                rawValue: defaults.string(forKey: PreferenceKeys.lastTopLevelDestination) ?? "",
+            ) ?? .loans,
+            deviceCredentialEnabled: defaults.bool(forKey: PreferenceKeys.deviceCredentialEnabled),
+        )
+    }
+
+    private func publish() {
+        let model = current()
+        for subscriber in subscribers.values { subscriber.yield(model) }
     }
 }
 """
 notes = """
 The class implements the port and nothing else: no cache, no second source, no business rule. Every
 read goes through `current()`, the one mapper from `UserDefaults` to the model, so a new key is one
-line in `PreferenceKeys`, one line in `current()` and one setter. The `AsyncStream` buffers the
-newest value only, because a settings screen only ever needs the latest model; a slow collector
-misses an old value by design.
+line in `PreferenceKeys`, one line in `current()` and one setter. Each read of `preferences` is a
+new subscription: a fresh `AsyncStream` seeded with `current()`, registered until its consumer
+stops, so an observer that is cancelled and restarted gets the stored model and every later write
+instead of a finished stream. Each stream buffers the newest value only, because a settings screen
+only ever needs the latest model; a slow collector misses an old value by design.
 
 The app injects UserDefaults.standard; a test supplies a fresh throwaway suite. Extension
 snapshots travel through the protected files in the shared App Group container.
@@ -104,14 +163,17 @@ Sendable` is needed. No `@Observable`: observation belongs to `AppState`, which 
 visibility = "public"
 suite = "injected with .standard as the default"
 keys = "PreferenceKeys constants only"
-stream = "one AsyncStream of the whole model, buffering the newest value"
-stored = "the suite, the continuation and the stream; no cached AppPreferences"
+stream = "a fresh AsyncStream of the whole model per subscription, seeded with current() and buffering the newest value"
+stored = "the suite and the live subscribers' continuations; no cached AppPreferences"
 notes = """
 `preferences` is the only public property. It is an `AsyncStream`, not a `CurrentValueSubject` or a
-published value, so a caller observes changes without retaining the repository. The continuation is
-private and is finished only by `deinit`, so the stream ends with the repository rather than
-leaking. `current()` is a function, not a stored property: reading the suite on every call keeps
-the value honest if another process in the App Group writes the same key.
+published value, so a caller observes changes without retaining the repository. Every read returns
+a new stream with its own continuation, registered under a fresh id and yielded `current()` at
+once; when the consumer stops, `onTermination` removes that continuation, so a cancelled observer
+leaves nothing behind and a replacement observer is never handed a finished stream. `deinit`
+finishes whatever is still registered. `current()` is a function, not a stored property: reading
+the suite on every call keeps the value honest if another process in the App Group writes the same
+key.
 """
 
 [methods]
@@ -246,6 +308,7 @@ cases = [
     "a value written by the extension appears on the next `current()` read, because no model is cached",
     "two writers in the same defaults domain keep last-writer-wins; the repository does not merge",
     "a cancelled task must not write, so the setter checks cancellation before the suite call",
+    "an observer that is cancelled and replaced subscribes again: the new stream yields current() first and then every write, and the cancelled subscriber's continuation is removed",
     "a test suite is removed in a defer block, so no state leaks between tests",
 ]
 notes = """
@@ -264,6 +327,11 @@ output_example = """
 // ## Provides
 // - `UserDefaultsPreferencesRepository`: the live preferences store
 // - `preferences`: the AsyncStream a shell state observes
+//
+// ## Related Files
+// - `folder-structures/preferences/storage.toml`: the folder rule that places this file
+// - `comment-structures/core/_template/preferences/storage/`: the comment schema of its
+//   declarations
 //
 // ## Architecture Layer: Preferences
 // ## Bounded Context: app preferences
@@ -294,10 +362,12 @@ import Foundation
 /// Keys: `PreferenceKeys.themeMode` (String, the `ThemeMode` raw value, default `.system`),
 /// `PreferenceKeys.onboardingCompleted` (Bool, default false), `PreferenceKeys.hapticsEnabled`
 /// (Bool, default true), `PreferenceKeys.lastTopLevelDestination` (String, the
-/// `TopLevelDestination` raw value, default `.loans`).
+/// `TopLevelDestination` raw value, default `.loans`), `PreferenceKeys.deviceCredentialEnabled`
+/// (Bool, default false).
 ///
 /// Threading: main-actor isolated. A write is synchronous and small; the setter awaits only to
-/// check cancellation, and the stream buffers the newest model so a slow observer skips old values.
+/// check cancellation, and each subscription's stream buffers the newest model so a slow observer
+/// skips old values.
 ///
 /// Created_on: 31st-Oct-2026
 /// Created_by: Rusty
@@ -310,17 +380,34 @@ import Foundation
 @MainActor
 public final class UserDefaultsPreferencesRepository: PreferencesRepository {
     private let defaults: UserDefaults
-    private let continuation: AsyncStream<AppPreferences>.Continuation
 
-    /// The stored model; the newest value only, because a preferences screen never needs an old
-    /// one.
-    public let preferences: AsyncStream<AppPreferences>
+    /// The live subscriptions, keyed by id so a terminated consumer removes only its own entry.
+    private var subscribers: [UUID: AsyncStream<AppPreferences>.Continuation] = [:]
+
+    /// A new subscription per read: a fresh stream seeded with the stored model, then every write;
+    /// it buffers the newest value only, because a preferences screen never needs an old one.
+    public var preferences: AsyncStream<AppPreferences> {
+        let (stream, continuation) = AsyncStream.makeStream(
+            of: AppPreferences.self,
+            bufferingPolicy: .bufferingNewest(1),
+        )
+        let id = UUID()
+        subscribers[id] = continuation
+        continuation.onTermination = { [weak self] _ in
+            Task { @MainActor in self?.subscribers[id] = nil }
+        }
+        continuation.yield(current())
+        return stream
+    }
 
     /// The current first-run flag, read from the freshly mapped model.
     public var onboardingCompleted: Bool { current().onboardingCompleted }
 
-    /// Opens the repository over one suite and yields the initial model so `AppGate` leaves
-    /// `.loading`.
+    /// The user's device-credential choice, read from the freshly mapped model.
+    public var deviceCredentialEnabled: Bool { current().deviceCredentialEnabled }
+
+    /// Opens the repository over one suite; each subscription is seeded with the stored model so
+    /// `AppGate` leaves `.loading`.
     ///
     /// Parameters:
     /// - `defaults`: the suite to read and write; `.standard` for the app.
@@ -335,15 +422,10 @@ public final class UserDefaultsPreferencesRepository: PreferencesRepository {
     /// Related_tickets: N/A
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        (preferences, continuation) = AsyncStream.makeStream(
-            of: AppPreferences.self,
-            bufferingPolicy: .bufferingNewest(1),
-        )
-        continuation.yield(current())
     }
 
     isolated deinit {
-        continuation.finish()
+        for subscriber in subscribers.values { subscriber.finish() }
     }
 
     /// Reads every key once and applies the model's defaults.
@@ -367,6 +449,7 @@ public final class UserDefaultsPreferencesRepository: PreferencesRepository {
             lastTopLevelDestination: TopLevelDestination(
                 rawValue: defaults.string(forKey: PreferenceKeys.lastTopLevelDestination) ?? "",
             ) ?? .loans,
+            deviceCredentialEnabled: defaults.bool(forKey: PreferenceKeys.deviceCredentialEnabled),
         )
     }
 
@@ -405,7 +488,7 @@ public final class UserDefaultsPreferencesRepository: PreferencesRepository {
     public func setThemeMode(_ mode: ThemeMode) async {
         guard !Task.isCancelled else { return }
         defaults.set(mode.rawValue, forKey: PreferenceKeys.themeMode)
-        continuation.yield(current())
+        publish()
     }
 
     /// Writes the onboarding flag and publishes the new model.
@@ -424,7 +507,7 @@ public final class UserDefaultsPreferencesRepository: PreferencesRepository {
     public func setOnboardingCompleted(_ completed: Bool) async {
         guard !Task.isCancelled else { return }
         defaults.set(completed, forKey: PreferenceKeys.onboardingCompleted)
-        continuation.yield(current())
+        publish()
     }
 
     /// Writes the haptics flag and publishes the new model.
@@ -443,7 +526,7 @@ public final class UserDefaultsPreferencesRepository: PreferencesRepository {
     public func setHapticsEnabled(_ enabled: Bool) async {
         guard !Task.isCancelled else { return }
         defaults.set(enabled, forKey: PreferenceKeys.hapticsEnabled)
-        continuation.yield(current())
+        publish()
     }
 
     /// Writes the last top-level destination and publishes the new model.
@@ -462,7 +545,32 @@ public final class UserDefaultsPreferencesRepository: PreferencesRepository {
     public func setLastTopLevelDestination(_ destination: TopLevelDestination) async {
         guard !Task.isCancelled else { return }
         defaults.set(destination.rawValue, forKey: PreferenceKeys.lastTopLevelDestination)
-        continuation.yield(current())
+        publish()
+    }
+
+    /// Writes the device-credential choice and publishes the new model.
+    ///
+    /// Parameters:
+    /// - `enabled`: whether every sign-off asks for the device credential.
+    ///
+    /// Created_on: 8th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    public func setDeviceCredentialEnabled(_ enabled: Bool) async {
+        guard !Task.isCancelled else { return }
+        defaults.set(enabled, forKey: PreferenceKeys.deviceCredentialEnabled)
+        publish()
+    }
+
+    /// Yields the freshly mapped model to every live subscription.
+    private func publish() {
+        let model = current()
+        for subscriber in subscribers.values { subscriber.yield(model) }
     }
 }
 """

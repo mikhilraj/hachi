@@ -118,6 +118,10 @@ output_example = """
 // ## Provides
 // - `SDKForwardingLogger`: the release Logger implementation
 //
+// ## Related Files
+// - `folder-structures/composition_root/app_shell.toml`: the folder rule that places this file
+// - `comment-structures/composition_root/`: the comment schema of its declarations
+//
 // ## Architecture Layer: Composition root
 // ## Bounded Context: observability
 // ## Swift Package: {Project}AppShell
@@ -177,6 +181,26 @@ version = "no version value is a field: the closed AppLogField set has no versio
 [full_example]
 code = '''
 // # Technical Adapter
+// Declares `SDKForwardingLogger`, `OSLogLogger` and `NoopLogger` for {Project}AppShell: forwards
+// the app's typed log fields to the SDK's diagnostics sink.
+//
+// ## Provides
+// - `SDKForwardingLogger`: forwards the app's typed log fields to the SDK's diagnostics sink
+// - `OSLogLogger`: the struct declared in this file
+// - `NoopLogger`: a logger for fixtures and for the Release start-up path before the SDK is ready
+// - `UITestApprovalsSurface`: the scripted approvals surface a UI-test launch injects (S-9)
+// - `UITestMembers`: the scripted members surface a UI-test launch injects (S-9)
+// - `UITestSdkState`: scripted SDK state streams for `#if DEBUG` UI-test fixtures (S-9)
+// - `BuildInfo`: the build settings the app delegate reads
+//
+// ## Related Files
+// - `folder-structures/composition_root/app_shell.toml`: the folder rule that places this file
+// - `comment-structures/composition_root/`: the comment schema of its declarations
+//
+// ## Architecture Layer: Composition root
+// ## Bounded Context: application
+// ## Swift Package: {Project}AppShell
+// ## Team: AI Developer
 //
 // Created_on: 31st-Oct-2026
 // Created_by: Rusty
@@ -192,6 +216,8 @@ import Foundation
 import os
 #endif
 import {Project}CoreCommon
+import {Project}CoreSurface
+import {Project}CoreUI
 import {Project}Sdk
 
 /// Forwards the app's typed log fields to the SDK's diagnostics sink.
@@ -280,7 +306,9 @@ public struct OSLogLogger: {Project}CoreCommon.Logger {
 }
 #endif
 
-/// A logger for fixtures and startup before release diagnostics are available.
+/// A logger for fixtures and for the Release start-up path before the SDK is ready: the SDK's
+/// diagnostics gate accepts no entry before `.ready`, so a pre-ready failure is reported by the
+/// SDK's own `.failed` state, which gates the shell, and is never written here.
 ///
 /// Created_on: 31st-Oct-2026
 /// Created_by: Rusty
@@ -345,7 +373,7 @@ nonisolated struct UITestApprovalsSurface: ApprovalsSurface {
 /// Related_tickets: N/A
 nonisolated struct UITestMembers: Members {
     func language() async -> LanguageTag {
-        (try? LanguageTag(validating: "en")) ?? .undetermined
+        BuildInfo.languageTag
     }
 
     func signIn(phone: PhoneNumber) async throws -> OtpChallenge {
@@ -388,6 +416,14 @@ enum UITestSdkState {
 /// The build settings the app delegate reads; the xcconfig supplies the standard values, and the
 /// desk identity and receipt footer are named host values.
 ///
+/// Values:
+/// - `environment`: Release is production; Debug is staging, or the local server when the Debug
+///   configuration sets `LOCAL_BASE_URL`, which reaches the bundle as `SdkLocalBaseURL`
+/// - `appVersion`: the installed marketing version, read from the bundle through `AppInfo`
+/// - `languageTag`: the first-run language, the device's first preferred language the SDK can
+///   represent; after the first run the SDK keeps the member's own setting
+/// - `formattingLocale` and `checkoutPolicy`: the product's market and payment data
+///
 /// Created_on: 31st-Oct-2026
 /// Created_by: Rusty
 /// Updated_on: N/A
@@ -396,14 +432,495 @@ enum UITestSdkState {
 /// Review_date: N/A
 /// Domain_expert: iOS Platform Lead
 /// Related_tickets: N/A
-enum BuildInfo {
-    static let environment = Environment.production
-    static let appVersion = "1.0.0"
-    static let languageTag = (try? LanguageTag(validating: "en")) ?? .undetermined
+nonisolated enum BuildInfo {
+    /// The SDK environment this build configuration selects.
+    static var environment: Environment {
+        #if DEBUG
+        selectEnvironment(isDebug: true, localBaseURL: localBaseURL)
+        #else
+        selectEnvironment(isDebug: false, localBaseURL: "")
+        #endif
+    }
+
+    /// The installed marketing version the SDK receives as the host version.
+    static var appVersion: String { AppInfo.live.version }
+
+    /// The SDK's first-run language, derived from the device's preferred languages.
+    static var languageTag: LanguageTag { firstRunLanguage(preferred: Locale.preferredLanguages) }
+
     /// The desk identity the SDK prints; a required `SdkConfig` value with no SDK default.
     static let deskId = "{project}-desk"
+
     /// The footer the SDK prints on every receipt; a required `SdkConfig` value.
     static let receiptFooter = "{project}"
+
+    /// The product's `[market] formatting_locale`; money is grouped this way in every UI locale.
+    static let formattingLocale = "{formatting_locale}"
+
+    /// The payment destination the product approves for a rail hand-off.
+    static let checkoutPolicy = CheckoutPolicy(
+        paymentScheme: "{payment_app_scheme}",
+        paymentPackage: "{payment_app_package}"
+    )
+
+    /// The Debug override from the `LOCAL_BASE_URL` build setting; empty when it is not set.
+    private static var localBaseURL: String {
+        Bundle.main.object(forInfoDictionaryKey: "SdkLocalBaseURL") as? String ?? ""
+    }
+
+    /// Selects the environment: production in Release; in Debug the local server when the
+    /// override is an http or https URL with a host, staging otherwise.
+    ///
+    /// Parameters:
+    /// - `isDebug`: whether this is the Debug configuration.
+    /// - `localBaseURL`: the `LOCAL_BASE_URL` build setting.
+    ///
+    /// Created_on: 8th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    static func selectEnvironment(isDebug: Bool, localBaseURL: String) -> Environment {
+        guard isDebug else { return .production }
+        let trimmed = localBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed), url.host != nil,
+              let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http"
+        else { return .staging }
+        return .local(baseURL: url)
+    }
+
+    /// The first preferred language the SDK can represent: the full tag, then its language
+    /// code alone, and the SDK's undetermined tag when none fits.
+    ///
+    /// Parameters:
+    /// - `preferred`: the device's preferred languages, most preferred first.
+    ///
+    /// Created_on: 8th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    static func firstRunLanguage(preferred: [String]) -> LanguageTag {
+        for identifier in preferred {
+            if let tag = try? LanguageTag(validating: identifier) { return tag }
+            let code = Locale(identifier: identifier).language.languageCode?.identifier ?? ""
+            if let tag = try? LanguageTag(validating: code) { return tag }
+        }
+        return .undetermined
+    }
+}
+
+// Sources/{Project}AppShell/Platform/WatchRelayCodec.swift
+// # WatchRelayCodec.swift
+// Declares `WatchRelayCodec` for {Project}AppShell: the phone half of the relay envelope.
+//
+// ## Provides
+// - `WatchRelayCodec`: the phone half of the relay envelope
+//
+// ## Related Files
+// - `folder-structures/composition_root/app_shell.toml`: the folder rule that places this file
+// - `comment-structures/composition_root/`: the comment schema of its declarations
+//
+// ## Architecture Layer: Composition root
+// ## Bounded Context: application
+// ## Swift Package: {Project}AppShell
+// ## Team: AI Developer
+//
+// Created_on: 8th-Dec-2026
+// Created_by: Rusty
+// Updated_on: N/A
+// Updated_by: N/A
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: iOS Platform Lead
+// Related_tickets: N/A
+//
+import Foundation
+
+/// The phone half of the relay envelope: the three kinds the phone writes and the two it reads.
+///
+/// Purpose: frames every body in `contract_version`, `kind` and `body` with ISO 8601 dates, the
+/// shape the watch decodes. A `signed_out` event names no approval, so its `approval_id` is
+/// omitted rather than sent empty. The codec names no SDK type (S-20).
+///
+/// Created_on: 8th-Dec-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: iOS Platform Lead
+/// Related_tickets: N/A
+nonisolated enum WatchRelayCodec {
+    /// RELAY_CONTRACT_VERSION: carried in every envelope, both directions.
+    static let contractVersion: UInt32 = 1
+
+    /// The event kind the phone sends when the member signs out.
+    static let signedOutEvent = "signed_out"
+
+    /// One pending approval as the watch lists it.
+    struct Renewal: Codable, Equatable, Sendable {
+        let approvalId: String
+        let label: String
+        let deadline: Date
+        let status: String
+        let highValue: Bool
+
+        private enum CodingKeys: String, CodingKey {
+            case approvalId = "approval_id"
+            case label = "short_label"
+            case deadline
+            case status
+            case highValue = "high_value"
+        }
+    }
+
+    /// The pending list the phone publishes.
+    struct Snapshot: Codable, Equatable, Sendable {
+        let pendingCount: Int
+        let pending: [Renewal]
+        let correlationId: String?
+        let generatedAt: Date
+
+        private enum CodingKeys: String, CodingKey {
+            case pendingCount = "pending_count"
+            case pending
+            case correlationId = "correlation_id"
+            case generatedAt = "generated_at"
+        }
+    }
+
+    /// One event the phone pushes; `approvalId` is nil for a session event.
+    struct Event: Codable, Equatable, Sendable {
+        let eventKind: String
+        let approvalId: String?
+        let correlationId: String?
+        let occurredAt: Date
+
+        private enum CodingKeys: String, CodingKey {
+            case eventKind = "event_kind"
+            case approvalId = "approval_id"
+            case correlationId = "correlation_id"
+            case occurredAt = "occurred_at"
+        }
+    }
+
+    /// The watch's one-shot ask for a fresh snapshot.
+    struct Request: Codable, Equatable, Sendable {
+        let requestId: String
+        let kind: String
+
+        private enum CodingKeys: String, CodingKey {
+            case requestId = "request_id"
+            case kind
+        }
+    }
+
+    /// What the phone reads from the watch.
+    enum Inbound: Equatable, Sendable {
+        case request(Request)
+        case other(kind: String)
+    }
+
+    /// The envelope around one body.
+    private struct Envelope<Body: Codable>: Codable {
+        let contractVersion: UInt32
+        let kind: String
+        let body: Body
+
+        private enum CodingKeys: String, CodingKey {
+            case contractVersion = "contract_version"
+            case kind
+            case body
+        }
+    }
+
+    /// The envelope's header, read before the body.
+    private struct Header: Decodable {
+        let contractVersion: UInt32
+        let kind: String
+
+        private enum CodingKeys: String, CodingKey {
+            case contractVersion = "contract_version"
+            case kind
+        }
+    }
+
+    /// The failure of a read: a contract version this phone does not speak.
+    enum CodecError: Error, Equatable {
+        case versionMismatch(UInt32)
+    }
+
+    /// Frames a snapshot.
+    static func encode(_ snapshot: Snapshot) throws -> Data {
+        try encoder().encode(Envelope(contractVersion: contractVersion, kind: "snapshot",
+                                      body: snapshot))
+    }
+
+    /// Frames an event.
+    static func encode(_ event: Event) throws -> Data {
+        try encoder().encode(Envelope(contractVersion: contractVersion, kind: "event", body: event))
+    }
+
+    /// The event that tells the watch the member signed out; it names no approval.
+    static func signedOut(at instant: Date) -> Event {
+        Event(eventKind: signedOutEvent, approvalId: nil, correlationId: nil, occurredAt: instant)
+    }
+
+    /// Reads one envelope from the watch, refusing another contract version.
+    static func decode(_ data: Data) throws -> Inbound {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let header = try decoder.decode(Header.self, from: data)
+        guard header.contractVersion == contractVersion else {
+            throw CodecError.versionMismatch(header.contractVersion)
+        }
+        guard header.kind == "request" else { return .other(kind: header.kind) }
+        return .request(try decoder.decode(Envelope<Request>.self, from: data).body)
+    }
+
+    /// The one encoder: sorted keys and ISO 8601 dates.
+    private static func encoder() -> JSONEncoder {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        return encoder
+    }
+}
+
+// Sources/{Project}AppShell/Platform/WatchRelay.swift
+// # WatchRelay.swift
+// Declares `WatchSnapshotSource` and `WatchRelay` for {Project}AppShell: the pending list the relay
+// publishes.
+//
+// ## Provides
+// - `WatchSnapshotSource`: the pending list the relay publishes
+// - `WatchRelay`: the phone's one WatchConnectivity adapter (S-20)
+//
+// ## Related Files
+// - `folder-structures/composition_root/app_shell.toml`: the folder rule that places this file
+// - `comment-structures/composition_root/`: the comment schema of its declarations
+//
+// ## Architecture Layer: Composition root
+// ## Bounded Context: application
+// ## Swift Package: {Project}AppShell
+// ## Team: AI Developer
+//
+// Created_on: 8th-Dec-2026
+// Created_by: Rusty
+// Updated_on: N/A
+// Updated_by: N/A
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: iOS Platform Lead
+// Related_tickets: N/A
+//
+import Foundation
+import WatchConnectivity
+import struct os.OSAllocatedUnfairLock
+import {Project}CoreSurface
+import {Project}CoreUI
+import {Project}Sdk
+
+/// The pending list the relay publishes; the shell builds it from the approvals surface, so the
+/// relay itself reads no SDK surface.
+///
+/// Created_on: 8th-Dec-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: iOS Platform Lead
+/// Related_tickets: N/A
+nonisolated struct WatchSnapshotSource: Sendable {
+    let snapshot: @Sendable () async throws -> WatchRelayCodec.Snapshot
+
+    /// The live source: the pending approvals, each with its kind's label and whether the SDK
+    /// priced it, the high-value flag the watch shows (D18).
+    ///
+    /// Parameters:
+    /// - `circulation`: the app-owned approvals surface.
+    ///
+    /// Created_on: 8th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    static func live(_ circulation: ApprovalsSurface) -> WatchSnapshotSource {
+        WatchSnapshotSource {
+            let pending = try await circulation.listApprovals()
+            let renewals = await MainActor.run {
+                pending.map { approval in
+                    WatchRelayCodec.Renewal(
+                        approvalId: approval.approvalId.rawValue,
+                        label: RenewalKindText(approval.kind).text.string,
+                        deadline: Date(
+                            timeIntervalSince1970: Double(approval.requestedAt.unixMillis) / 1_000
+                        ),
+                        status: "pending",
+                        highValue: approval.amount != nil
+                    )
+                }
+            }
+            return WatchRelayCodec.Snapshot(
+                pendingCount: renewals.count, pending: renewals, correlationId: nil,
+                generatedAt: Date()
+            )
+        }
+    }
+}
+
+/// The phone's one WatchConnectivity adapter (S-20).
+///
+/// Purpose: the only importer of WatchConnectivity and the only writer of a relay envelope. The
+/// app delegate creates and keeps it at launch when the product ships the watch companion: it
+/// becomes the session delegate and activates `WCSession.default`, publishes the snapshot as the
+/// application context once the session is active, answers a reachable watch's `request` with
+/// the latest snapshot envelope through the message reply handler while it refreshes the
+/// context, and queues the `signed_out` event when the member signs out.
+///
+/// Created_on: 8th-Dec-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: iOS Platform Lead
+/// Related_tickets: N/A
+nonisolated final class WatchRelay: NSObject, WCSessionDelegate, Sendable {
+    private let source: WatchSnapshotSource
+    private let latest = OSAllocatedUnfairLock<Data?>(initialState: nil)
+
+    /// Builds the relay over the snapshot port.
+    ///
+    /// Parameters:
+    /// - `source`: the pending list the relay publishes.
+    ///
+    /// Created_on: 8th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    init(source: WatchSnapshotSource) {
+        self.source = source
+    }
+
+    /// Installs the relay as the session delegate and activates the session; does nothing on a
+    /// device that supports no paired watch.
+    ///
+    /// Created_on: 8th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    func activate() {
+        guard WatchConnectivity.WCSession.isSupported() else { return }
+        WCSession.default.delegate = self
+        WCSession.default.activate()
+    }
+
+    /// Reads a fresh snapshot, keeps its envelope for the next request and publishes it.
+    ///
+    /// Created_on: 8th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    func refresh() async {
+        guard let snapshot = try? await source.snapshot(),
+              let envelope = try? WatchRelayCodec.encode(snapshot)
+        else { return }
+        latest.withLock { $0 = envelope }
+        guard WCSession.default.activationState == .activated else { return }
+        try? WCSession.default.updateApplicationContext(["body": envelope])
+    }
+
+    /// Answers one envelope from the watch: a request gets the latest snapshot envelope.
+    ///
+    /// Parameters:
+    /// - `data`: the envelope the watch sent.
+    ///
+    /// Returns: the snapshot envelope that answers a request, or nil for anything else.
+    ///
+    /// Created_on: 8th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    func reply(to data: Data) -> Data? {
+        guard case .request? = try? WatchRelayCodec.decode(data) else { return nil }
+        return latest.withLock { $0 }
+    }
+
+    /// Queues the event that tells the watch the member signed out.
+    ///
+    /// Parameters:
+    /// - `instant`: when the session ended.
+    ///
+    /// Created_on: 8th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    func signedOut(at instant: Date) {
+        guard let envelope = try? WatchRelayCodec.encode(WatchRelayCodec.signedOut(at: instant))
+        else { return }
+        WCSession.default.transferUserInfo(["body": envelope])
+    }
+
+    /// Publishes the first snapshot once the session is active.
+    func session(
+        _ session: WCSession,
+        activationDidCompleteWith activationState: WCSessionActivationState,
+        error: (any Error)?
+    ) {
+        guard activationState == .activated else { return }
+        Task { await self.refresh() }
+    }
+
+    /// The session is moving to another watch; nothing is pending.
+    func sessionDidBecomeInactive(_ session: WCSession) {}
+
+    /// A watch switch finished: the default session is activated again.
+    func sessionDidDeactivate(_ session: WCSession) {
+        WCSession.default.activate()
+    }
+
+    /// Answers a reachable watch's request with the latest snapshot and refreshes the context.
+    func session(
+        _ session: WCSession,
+        didReceiveMessage message: [String: Any],
+        replyHandler: @escaping ([String: Any]) -> Void
+    ) {
+        guard let data = message["body"] as? Data, let envelope = reply(to: data) else { return }
+        replyHandler(["body": envelope])
+        Task { await self.refresh() }
+    }
 }
 '''
 
@@ -437,6 +954,22 @@ release = "the release build forwards through the SDK; the debug build writes to
 [test_example]
 code = '''
 // # Technical Adapter
+// Declares `RecordingDiagnostics` and `SDKForwardingLoggerTests` for {Project}AppShellTests:
+// records every entry the release logger forwards, so a test asserts the key and the text.
+//
+// ## Provides
+// - `RecordingDiagnostics`: records every entry the release logger forwards, so a test asserts the
+//   key and the text
+// - `SDKForwardingLoggerTests`: the struct declared in this file
+//
+// ## Related Files
+// - `folder-structures/composition_root/app_shell.toml`: the folder rule that places this file
+// - `comment-structures/composition_root/`: the comment schema of its declarations
+//
+// ## Architecture Layer: Testing
+// ## Bounded Context: application
+// ## Swift Package: {Project}AppShellTests
+// ## Team: AI Developer
 //
 // Created_on: 31st-Oct-2026
 // Created_by: Rusty
@@ -552,3 +1085,92 @@ preview = "A state-only preview constructs no logging adapter."
 review = "a log line without a LogEvents constant is a finding"
 check = "one sink, one key, one text"
 finding = "report the free-text field and the second logger"
+
+[watch_relay_test]
+path = "Tests/{Project}AppShellTests/Platform/WatchRelayTests.swift"
+rule = "the phone side of the relay contract: the signed_out event omits approval_id, a watch request round-trips the latest snapshot through the relay's reply entry point, and another contract version is refused"
+code = '''
+//
+// # Watch Relay Tests
+// The phone half of the relay contract, exercised through the codec and the relay's entry point.
+//
+// ## Provides
+// - `WatchRelayTests`: the signed-out event, the request round trip and the version guard
+//
+// ## Related Files
+// - `Sources/{Project}AppShell/Platform/WatchRelay.swift`: the adapter under test
+// - `Sources/{Project}AppShell/Platform/WatchRelayCodec.swift`: the envelope it writes
+//
+// ## Architecture Layer: Composition root (tests)
+// ## Bounded Context: watch relay
+// ## Swift Package: {Project}AppShellTests
+// ## Team: AI Developer
+//
+// Created_on: 8th-Dec-2026
+// Created_by: Rusty
+// Updated_on: N/A
+// Updated_by: N/A
+// Reviewed_by: Tech Lead
+// Review_date: N/A
+// Domain_expert: iOS Platform Lead
+// Related_tickets: N/A
+//
+import Foundation
+import Testing
+@testable import {Project}AppShell
+
+@Suite("Watch relay")
+struct WatchRelayTests {
+    let instant = Date(timeIntervalSince1970: 1_793_404_800)
+
+    @Test("a signed_out event carries its kind and omits approval_id")
+    func signedOutOmitsTheApproval() throws {
+        let data = try WatchRelayCodec.encode(WatchRelayCodec.signedOut(at: instant))
+        let envelope = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        #expect(envelope["contract_version"] as? Int == 1)
+        #expect(envelope["kind"] as? String == "event")
+        let body = try #require(envelope["body"] as? [String: Any])
+        #expect(body["event_kind"] as? String == "signed_out")
+        #expect(body["approval_id"] == nil)
+        #expect(body["occurred_at"] as? String == "2026-10-31T00:00:00Z")
+    }
+
+    @Test("a watch request is answered with the latest snapshot")
+    func aRequestRoundTripsTheSnapshot() async throws {
+        let renewal = WatchRelayCodec.Renewal(
+            approvalId: "renewal_1", label: "Renewal", deadline: instant, status: "pending",
+            highValue: true
+        )
+        let snapshot = WatchRelayCodec.Snapshot(
+            pendingCount: 1, pending: [renewal], correlationId: nil, generatedAt: instant
+        )
+        let relay = WatchRelay(source: WatchSnapshotSource { snapshot })
+        await relay.refresh()
+        let request = Data(
+            (#"{"contract_version":1,"kind":"request","#
+                + #""body":{"request_id":"r-1","kind":"snapshot"}}"#).utf8
+        )
+        let reply = try #require(relay.reply(to: request))
+        let envelope = try #require(JSONSerialization.jsonObject(with: reply) as? [String: Any])
+        #expect(envelope["kind"] as? String == "snapshot")
+        let body = try #require(envelope["body"] as? [String: Any])
+        #expect(body["pending_count"] as? Int == 1)
+        let pending = try #require(body["pending"] as? [[String: Any]])
+        #expect(pending.first?["approval_id"] as? String == "renewal_1")
+        #expect(pending.first?["high_value"] as? Bool == true)
+    }
+
+    @Test("an envelope of another contract version is refused")
+    func anotherVersionIsRefused() {
+        let request = Data(
+            (#"{"contract_version":2,"kind":"request","#
+                + #""body":{"request_id":"r-1","kind":"snapshot"}}"#).utf8
+        )
+        #expect(throws: WatchRelayCodec.CodecError.versionMismatch(2)) {
+            try WatchRelayCodec.decode(request)
+        }
+        let relay = WatchRelay(source: WatchSnapshotSource { throw CancellationError() })
+        #expect(relay.reply(to: request) == nil)
+    }
+}
+'''

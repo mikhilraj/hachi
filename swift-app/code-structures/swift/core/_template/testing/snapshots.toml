@@ -122,6 +122,10 @@ output_example = """
 // - `SnapshotHarness`: the renderer
 // - `SnapshotMatrix`: the light/dark, locale, type-size and device matrix
 //
+// ## Related Files
+// - `folder-structures/testing/snapshots.toml`: the folder rule that places this file
+// - `comment-structures/core/_template/testing/snapshots/`: the comment schema of its declarations
+//
 // ## Architecture Layer: Testing
 // ## Bounded Context: test support
 // ## Swift Package: {Project}CoreTesting
@@ -153,7 +157,7 @@ public struct SnapshotHarness {
 render = "ImageRenderer at a fixed scale and size"
 compare = "a per-pixel comparison with a stated tolerance"
 reference = "__Snapshots__ next to the test; the file name encodes the matrix case"
-failure = "a mismatch throws and attaches the actual, expected and diff images"
+failure = "a mismatch records the actual, expected and diff PNGs as Swift Testing attachments named {case}-actual.png, {case}-expected.png and {case}-diff.png, then throws SnapshotError.mismatch carrying the same three PNGs in SnapshotArtifacts"
 update = "an update rewrites only the named reference; a reviewer inspects it"
 no_device = "the harness never reads UIScreen.main or the device traits"
 
@@ -167,6 +171,24 @@ rule = "every Screen is rendered in every combination; a missing case fails the 
 [full_example]
 code = '''
 // # Snapshots
+// Declares `SnapshotHarness`, `SnapshotArtifacts` and `SnapshotMatrix` for {Project}CoreTesting.
+//
+// ## Provides
+// - `SnapshotHarness`: the struct declared in this file
+// - `SnapshotArtifacts`: the three PNGs a failed comparison hands to the test runner
+// - `SnapshotMatrix`: the enum declared in this file
+// - `SnapshotCase`: one cell of the snapshot matrix: the traits and the state it renders
+// - `ImageDiff`: the per-pixel comparison the harness applies to a rendered PNG image
+// - `SnapshotError`: the enum declared in this file
+//
+// ## Related Files
+// - `folder-structures/testing/snapshots.toml`: the folder rule that places this file
+// - `comment-structures/core/_template/testing/snapshots/`: the comment schema of its declarations
+//
+// ## Architecture Layer: Testing
+// ## Bounded Context: test support
+// ## Swift Package: {Project}CoreTesting
+// ## Team: AI Developer
 //
 // Created_on: 31st-Oct-2026
 // Created_by: Rusty
@@ -178,7 +200,9 @@ code = '''
 // Related_tickets: N/A
 //
 import CoreGraphics
+import Foundation
 import SwiftUI
+import Testing
 import UIKit
 
 @MainActor
@@ -215,8 +239,44 @@ public struct SnapshotHarness {
         }
         let difference = try ImageDiff.compare(data, expected, tolerance: tolerance)
         guard difference.isWithinTolerance else {
-            throw SnapshotError.mismatch(name: name, difference: difference)
+            let artifacts = SnapshotArtifacts(
+                actual: data,
+                expected: expected,
+                diff: try ImageDiff.diffImage(data, expected)
+            )
+            artifacts.attach(named: name)
+            throw SnapshotError.mismatch(name: name, difference: difference, artifacts: artifacts)
         }
+    }
+}
+
+/// The three PNGs a failed comparison hands to the test runner: what was rendered, what the
+/// reference holds and a diff that marks every differing pixel opaque red on transparency.
+///
+/// Created_on: 31st-Oct-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: iOS Platform Lead
+/// Related_tickets: N/A
+nonisolated public struct SnapshotArtifacts: Sendable, Equatable {
+    public let actual: Data
+    public let expected: Data
+    public let diff: Data
+
+    public init(actual: Data, expected: Data, diff: Data) {
+        self.actual = actual
+        self.expected = expected
+        self.diff = diff
+    }
+
+    /// Records the three PNGs as attachments of the running test, named after the cell.
+    public func attach(named name: String) {
+        Testing.Attachment.record(actual, named: "\(name)-actual.png")
+        Testing.Attachment.record(expected, named: "\(name)-expected.png")
+        Testing.Attachment.record(diff, named: "\(name)-diff.png")
     }
 }
 
@@ -332,6 +392,35 @@ nonisolated public enum ImageDiff {
         return Result(difference: Double(peak) / 255, tolerance: tolerance, firstPixel: first)
     }
 
+    /// Builds the diff PNG: a pixel that differs in any channel is opaque red, every other pixel
+    /// is transparent, so the image overlays either PNG in a viewer.
+    @MainActor
+    public static func diffImage(_ actual: Data, _ expected: Data) throws -> Data {
+        let lhs = try bitmap(actual)
+        let rhs = try bitmap(expected)
+        guard lhs.width == rhs.width, lhs.height == rhs.height else {
+            throw SnapshotError.sizeMismatch
+        }
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(
+                  data: nil, width: lhs.width, height: lhs.height,
+                  bitsPerComponent: 8, bytesPerRow: lhs.width * 4, space: space,
+                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ), let data = context.data else { throw SnapshotError.renderFailed }
+        let pixels = data.assumingMemoryBound(to: UInt8.self)
+        for offset in stride(from: 0, to: lhs.width * lhs.height * 4, by: 4) {
+            let differs = (0..<4).contains { lhs.bytes[offset + $0] != rhs.bytes[offset + $0] }
+            pixels[offset] = differs ? 255 : 0
+            pixels[offset + 1] = 0
+            pixels[offset + 2] = 0
+            pixels[offset + 3] = differs ? 255 : 0
+        }
+        guard let image = context.makeImage(), let png = UIImage(cgImage: image).pngData() else {
+            throw SnapshotError.renderFailed
+        }
+        return png
+    }
+
     private static func bitmap(_ png: Data) throws -> (width: Int, height: Int, bytes: Data) {
         guard let provider = CGDataProvider(data: png as CFData),
               let image = CGImage(
@@ -361,7 +450,7 @@ nonisolated public enum SnapshotError: Error, CustomStringConvertible, Sendable 
     case decodeFailed
     case sizeMismatch
     case missingReference(String)
-    case mismatch(name: String, difference: ImageDiff.Result)
+    case mismatch(name: String, difference: ImageDiff.Result, artifacts: SnapshotArtifacts)
 
     public var description: String {
         switch self {
@@ -369,9 +458,9 @@ nonisolated public enum SnapshotError: Error, CustomStringConvertible, Sendable 
         case .sizeMismatch: "snapshot dimensions differ"
         case .decodeFailed: "a reference is not a PNG"
         case .missingReference(let name): "missing reference \(name)"
-        case .mismatch(let name, let difference):
+        case .mismatch(let name, let difference, _):
             "snapshot \(name) differs at \(difference.firstPixel ?? "unknown")"
-                + " (\(difference.difference))"
+                + " (\(difference.difference)); actual, expected and diff PNGs are attached"
         }
     }
 }
@@ -381,8 +470,19 @@ nonisolated public enum SnapshotError: Error, CustomStringConvertible, Sendable 
 code = '''
 // Tests/{Project}CoreTestingTests/ImageDiffTests.swift
 // # ImageDiffTests.swift
+// The ImageDiffTests.swift file of {Project}CoreTestingTests.
 //
+// ## Provides
+// - `ImageDiffTests.swift`: the file declared in this file
+//
+// ## Related Files
+// - `folder-structures/testing/snapshots.toml`: the folder rule that places this file
+// - `comment-structures/core/_template/testing/snapshots/`: the comment schema of its declarations
+//
+// ## Architecture Layer: Testing
+// ## Bounded Context: test support
 // ## Swift Package: {Project}CoreTestingTests
+// ## Team: AI Developer
 //
 // Created_on: 31st-Oct-2026
 // Created_by: Rusty
@@ -414,6 +514,35 @@ import {Project}CoreTesting
     #expect(mismatch.difference == 1)
     #expect(mismatch.firstPixel == "(1, 0)")
     #expect(!mismatch.isWithinTolerance)
+}
+
+@Test @MainActor func aMismatchCarriesTheThreeImages() throws {
+    let red = try #require(Data(base64Encoded:
+        "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAADklEQVR4nGP4"
+            + "z8DwH4QBEfcD/ePF9e8AAAAASUVORK5CYII="
+    ))
+    let blue = try #require(Data(base64Encoded:
+        "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAADklEQVR4nGP4"
+            + "z8AAQv8BD/kD/YURmXYAAAAASUVORK5CYII="
+    ))
+    // Only the second pixel differs, so the diff leaves the first transparent and marks the
+    // second opaque red: against the all-red image it differs at the first pixel only.
+    let diff = try ImageDiff.diffImage(red, blue)
+    let againstRed = try ImageDiff.compare(diff, red, tolerance: 0)
+    #expect(againstRed.firstPixel == "(0, 0)")
+    let artifacts = SnapshotArtifacts(actual: red, expected: blue, diff: diff)
+    let error = SnapshotError.mismatch(
+        name: "renewal-detail-en-light",
+        difference: try ImageDiff.compare(red, blue, tolerance: 0.02),
+        artifacts: artifacts
+    )
+    guard case .mismatch(_, _, let carried) = error else {
+        Issue.record("expected a mismatch")
+        return
+    }
+    #expect(carried.actual == red)
+    #expect(carried.expected == blue)
+    #expect(!carried.diff.isEmpty)
 }
 '''
 

@@ -119,6 +119,10 @@ output_example = """
 // ## Provides
 // - `LayerDependenciesTests`: the import-rule suite
 //
+// ## Related Files
+// - `folder-structures/testing/architecture_tests.toml`: the folder rule that places this file
+// - `comment-structures/composition_root/`: the comment schema of its declarations
+//
 // ## Architecture Layer: Testing (architecture)
 // ## Bounded Context: structure
 // ## Swift Package: {Project}ArchitectureTests
@@ -174,6 +178,24 @@ rule = "a failure is a test failure: the architecture suite runs in CI"
 [full_example]
 code = '''
 // # Architecture Test
+// Declares `LayerDependenciesTests`, `ImportRuleFixtureTests` and `LayerRules` for
+// {Project}ArchitectureTests.
+//
+// ## Provides
+// - `LayerDependenciesTests`: the struct declared in this file
+// - `ImportRuleFixtureTests`: the struct declared in this file
+// - `LayerRules`: the import rules as pure functions, so a negative fixture proves each one fails
+// - `SourceTreeError`: the enum declared in this file
+// - `SourceTree`: the enum declared in this file
+//
+// ## Related Files
+// - `folder-structures/testing/architecture_tests.toml`: the folder rule that places this file
+// - `comment-structures/composition_root/`: the comment schema of its declarations
+//
+// ## Architecture Layer: Testing
+// ## Bounded Context: architecture
+// ## Swift Package: {Project}ArchitectureTests
+// ## Team: AI Developer
 //
 // Created_on: 31st-Oct-2026
 // Created_by: Rusty
@@ -187,38 +209,42 @@ code = '''
 import Foundation
 import Testing
 
+/// The trees every rule scans; a rule that read one target would miss the app and its extensions.
+let scannedRoots = ["Sources", "App", "Extensions", "UITests"]
+
 @Suite("Layer dependencies")
 struct LayerDependenciesTests {
     @Test("a feature imports no other feature except its own Extension product (S-10)")
     func featureToFeatureIsForbidden() throws {
-        for file in try SourceTree.files(in: "Sources")
-        where file.target.hasPrefix("{Project}Feature") {
-            let isExtension = file.target.hasSuffix("Extension")
-            let otherFeatures = file.imports.filter { imported in
-                guard imported.hasPrefix("{Project}Feature"), imported != file.target else {
-                    return false
-                }
-                if !isExtension && imported == "\(file.target)Extension" { return false }
-                return true
-            }
-            #expect(otherFeatures.isEmpty, "\(file.path) imports \(otherFeatures)")
+        for file in try SourceTree.files(in: scannedRoots) {
+            let forbidden = LayerRules.foreignFeatureImports(in: file)
+            #expect(forbidden.isEmpty, "\(file.relativePath) imports \(forbidden)")
         }
     }
 
     @Test("a core target imports no feature")
     func coreToFeatureIsForbidden() throws {
-        for file in try SourceTree.files(in: "Sources")
+        for file in try SourceTree.files(in: scannedRoots)
         where file.target.hasPrefix("{Project}Core") {
             #expect(file.imports.filter { $0.hasPrefix("{Project}Feature") }.isEmpty,
-                    "\(file.path) imports a feature")
+                    "\(file.relativePath) imports a feature")
         }
     }
 
     @Test("a feature imports no shell")
     func featureToShellIsForbidden() throws {
-        for file in try SourceTree.files(in: "Sources")
+        for file in try SourceTree.files(in: scannedRoots)
         where file.target.hasPrefix("{Project}Feature") {
-            #expect(!file.imports.contains("{Project}AppShell"), "\(file.path) imports the shell")
+            #expect(!file.imports.contains("{Project}AppShell"),
+                    "\(file.relativePath) imports the shell")
+        }
+    }
+
+    @Test("an extension target and an Extension product import no UI, feature or SDK facade")
+    func extensionImportsAreFenced() throws {
+        for file in try SourceTree.files(in: scannedRoots) {
+            let forbidden = LayerRules.extensionViolations(in: file)
+            #expect(forbidden.isEmpty, "\(file.relativePath) imports \(forbidden)")
         }
     }
 
@@ -229,7 +255,7 @@ struct LayerDependenciesTests {
             "{Project}AppShell/{Project}AppDelegate.swift",
             "{Project}AppShell/Platform/SDKForwardingLogger.swift",
         ]
-        for file in try SourceTree.files(in: "Sources")
+        for file in try SourceTree.files(in: scannedRoots)
         where file.text.contains("{Project}Sdk.shared") {
             #expect(
                 allowed.contains(file.relativePath), "\(file.relativePath) reads the SDK object"
@@ -239,7 +265,7 @@ struct LayerDependenciesTests {
 
     @Test("a surface is named only in an initializer parameter or a stored property")
     func surfaceIsInitOnly() throws {
-        for file in try SourceTree.files(in: "Sources")
+        for file in try SourceTree.files(in: scannedRoots)
         where file.target.hasPrefix("{Project}Feature") {
             // Tokenize the source once. Comments and strings cannot declare surface types.
             let lexeme = #/(?s:/\*.*?\*/)|//[^\n]*|"(?:\\.|[^"\\])*"|\binit\b[?!]?|\w+|\S/#
@@ -271,7 +297,9 @@ struct LayerDependenciesTests {
                     declaringType = false
                 } else if token == "}" {
                     _ = scopes.popLast()
-                } else if token.first?.isUppercase == true, token.hasSuffix("Surface") {
+                } else if token.first?.isUppercase == true, token.hasSuffix("Surface"),
+                          previous != "import" {
+                    // Reached only off an import line: an import names a module, not a surface.
                     #expect(propertyType, "\(file.relativePath): unexpected surface in \(token)")
                 }
                 // Only the annotated type of a member let can name a surface outside init.
@@ -281,6 +309,75 @@ struct LayerDependenciesTests {
                     propertyType = false
                 }
             }
+        }
+    }
+}
+
+@Suite("Import rules reject their negative fixtures")
+struct ImportRuleFixtureTests {
+    @Test("an access-qualified import is read and a foreign feature import fails")
+    func accessQualifiedImportIsCaught() {
+        let file = SourceTree.File(
+            root: "Sources",
+            relativePath: "{Project}FeatureRenewals/Fixture.swift",
+            text: """
+                internal import {Project}FeatureFines
+                @preconcurrency public import struct Foundation.URL
+                @testable import {Project}CoreUI
+                """
+        )
+        #expect(file.imports == ["{Project}FeatureFines", "Foundation", "{Project}CoreUI"])
+        #expect(LayerRules.foreignFeatureImports(in: file) == ["{Project}FeatureFines"])
+    }
+
+    @Test("an extension target importing a feature UI target or the facade fails")
+    func extensionImportIsCaught() {
+        let file = SourceTree.File(
+            root: "Extensions",
+            relativePath: "HoldReminderExtension/HoldReminderExtension.swift",
+            text: """
+                import DeviceActivity
+                import {Project}FeatureRenewalsExtension
+                import {Project}FeatureRenewals
+                package import {Project}Sdk
+                """
+        )
+        #expect(file.target == "HoldReminderExtension")
+        #expect(LayerRules.extensionViolations(in: file) == [
+            "{Project}FeatureRenewals", "{Project}Sdk",
+        ])
+    }
+}
+
+/// The import rules as pure functions, so a negative fixture proves each one fails.
+enum LayerRules {
+    /// The modules an extension target or an Extension product may never import (S-10).
+    static let extensionForbidden: Set<String> = [
+        "{Project}CoreUI", "{Project}CoreDesignSystem", "{Project}CoreSurface", "{Project}Sdk",
+        "SwiftUI", "UIKit",
+    ]
+
+    /// Another feature's module, except the importing feature's own Extension product.
+    static func foreignFeatureImports(in file: SourceTree.File) -> [String] {
+        guard file.target.hasPrefix("{Project}Feature") else { return [] }
+        let isExtension = file.target.hasSuffix("Extension")
+        return file.imports.filter { imported in
+            guard imported.hasPrefix("{Project}Feature"), imported != file.target else {
+                return false
+            }
+            return isExtension || imported != "\(file.target)Extension"
+        }
+    }
+
+    /// A UI, feature or facade import in an extension target or an Extension product.
+    static func extensionViolations(in file: SourceTree.File) -> [String] {
+        let isExtensionTarget = file.root == "Extensions"
+        let isExtensionProduct = file.root == "Sources" && file.target.hasPrefix("{Project}Feature")
+            && file.target.hasSuffix("Extension")
+        guard isExtensionTarget || isExtensionProduct else { return [] }
+        return file.imports.filter { imported in
+            extensionForbidden.contains(imported)
+                || (imported.hasPrefix("{Project}Feature") && !imported.hasSuffix("Extension"))
         }
     }
 }
@@ -299,13 +396,34 @@ enum SourceTreeError: Error, CustomStringConvertible {
 
 enum SourceTree {
     struct File {
-        let path: URL
+        let root: String
         let target: String
         let relativePath: String
         let text: String
+
+        init(root: String, relativePath: String, text: String) {
+            self.root = root
+            self.relativePath = relativePath
+            self.text = text
+            target = relativePath.split(separator: "/").first.map(String.init) ?? ""
+        }
+
         var lines: [String] { text.split(separator: "\n").map(String.init) }
+
+        /// The module of every import declaration, whatever its attributes, access modifier or
+        /// declaration kind: `internal import X`, `@testable import X`, `import struct X.Y`.
         var imports: [String] {
-            lines.filter { $0.hasPrefix("import ") }.map { String($0.dropFirst(7)) }
+            // Attributes, an access modifier and an import kind may precede the module name.
+            let declaration = #/
+                ^ \s* (?: @\w+ \s+ )*
+                (?: (?: public | package | internal | fileprivate | private ) \s+ )?
+                import \s+
+                (?: (?: typealias | struct | class | enum | protocol | let | var | func ) \s+ )?
+                (\w+)
+            /#
+            return lines.compactMap { line in
+                line.firstMatch(of: declaration).map { String($0.output.1) }
+            }
         }
     }
 
@@ -321,20 +439,27 @@ enum SourceTree {
         throw SourceTreeError.packageRootNotFound(URL(fileURLWithPath: "\(filePath)"))
     }
 
-    static func files(in root: String, filePath: StaticString = #filePath) throws -> [File] {
-        let base = try packageRoot(from: filePath).appendingPathComponent(root).standardized
-        guard let enumerator = FileManager.default.enumerator(
-            at: base,
-            includingPropertiesForKeys: nil
-        ) else {
-            throw SourceTreeError.directoryNotFound(base)
-        }
+    /// Every Swift file under each root; a missing root fails the rule instead of passing it.
+    static func files(in roots: [String], filePath: StaticString = #filePath) throws -> [File] {
+        let package = try packageRoot(from: filePath)
         var files: [File] = []
-        for case let url as URL in enumerator where url.pathExtension == "swift" {
-            let relative = url.path.replacingOccurrences(of: base.path + "/", with: "")
-            let target = relative.split(separator: "/").first.map(String.init) ?? ""
-            files.append(File(path: url, target: target, relativePath: relative,
-                              text: try String(contentsOf: url, encoding: .utf8)))
+        for root in roots {
+            let base = package.appendingPathComponent(root).resolvingSymlinksInPath()
+            guard FileManager.default.fileExists(atPath: base.path),
+                  let enumerator = FileManager.default.enumerator(
+                      at: base,
+                      includingPropertiesForKeys: nil
+                  )
+            else {
+                throw SourceTreeError.directoryNotFound(base)
+            }
+            for case let url as URL in enumerator where url.pathExtension == "swift" {
+                // Both sides resolve symlinks, so a checkout under a linked folder stays relative.
+                let path = url.resolvingSymlinksInPath().path
+                let relative = path.replacingOccurrences(of: base.path + "/", with: "")
+                files.append(File(root: root, relativePath: relative,
+                                  text: try String(contentsOf: url, encoding: .utf8)))
+            }
         }
         return files
     }

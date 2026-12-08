@@ -357,6 +357,11 @@ import {Project}Sdk
 ///
 /// Concurrency: main-actor isolated; the two `.task` modifiers are cancelled with the view.
 ///
+/// Checkout: an `.openCheckout` hand-off is verified by `CheckoutLauncher` against the product's
+/// `CheckoutPolicy` before anything is presented: a web page opens in the in-app browser, whose
+/// sheet dismisses the completed detail when it closes; a payment-app URI opens through the
+/// system; a hand-off that fails verification is never presented and the user is told why.
+///
 /// Accessibility: the Route renders nothing itself; the Screen owns semantics. `privacySensitive`
 /// redacts the approval in the app switcher.
 ///
@@ -377,7 +382,9 @@ struct RenewalDetailRoute: View {
     @State private var toast: UiText?
     @State private var checkout: CheckoutLauncher?
     @SwiftUI.Environment(\\.dismiss) private var dismiss
+    @SwiftUI.Environment(\\.openURL) private var openURL
     private let id: ApprovalId
+    private let checkoutPolicy: CheckoutPolicy
     private let callbacks: RenewalsCallbacks
 
     init(
@@ -386,13 +393,8 @@ struct RenewalDetailRoute: View {
         callbacks: RenewalsCallbacks,
     ) {
         self.id = id
-        _model = State(
-            initialValue: RenewalDetailViewModel(
-                detail: dependencies.detail,
-                messages: RenewalsErrorMessages(shared: dependencies.messages),
-                logger: dependencies.logger
-            ),
-        )
+        self.checkoutPolicy = dependencies.checkout
+        _model = State(initialValue: dependencies.makeDetailViewModel(callbacks: callbacks))
         self.callbacks = callbacks
     }
 
@@ -413,8 +415,12 @@ struct RenewalDetailRoute: View {
                     // Domain failures are already mapped into model.state by load(id:).
                 }
             }
-            .sheet(item: $checkout) { $0 }
-            .alert(Text(verbatim: toast?.string ?? ""), isPresented: Binding(
+            .sheet(item: $checkout, onDismiss: { dismiss() }) { launcher in
+                if case .web(let url) = launcher {
+                    CheckoutWebView(url: url)
+                }
+            }
+            .alert(Text(toast ?? .plain("")), isPresented: Binding(
                 get: { toast != nil }, set: { if !$0 { toast = nil } }
             )) {}
             .task { await observeEffects(model.effects) }
@@ -422,19 +428,19 @@ struct RenewalDetailRoute: View {
 
     /// Performs one effect; the switch is exhaustive over the effect cases.
     ///
-    /// Created_on: 31st-Oct-2026
+    /// Created_on: 8th-Dec-2026
     /// Created_by: Rusty
     /// Updated_on: N/A
     /// Updated_by: N/A
     /// Reviewed_by: Tech Lead
     /// Review_date: N/A
-    /// Domain_expert: iOS Platform Lead
+    /// Domain_expert: Security Lead
     /// Related_tickets: N/A
     private func observeEffects(_ effects: AsyncStream<RenewalDetailUiEffect>) async {
         for await effect in effects {
             switch effect {
             case .openCheckout(let handoff):
-                checkout = CheckoutLauncher(handoff)
+                open(handoff)
             case .showMessage(let message):
                 toast = message
             case .dismiss:
@@ -442,15 +448,41 @@ struct RenewalDetailRoute: View {
             }
         }
     }
+
+    /// Opens a verified hand-off; one that fails verification is never presented.
+    ///
+    /// Parameters:
+    /// - `handoff`: the SDK's hand-off from a committed approval.
+    ///
+    /// Created_on: 8th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Security Lead
+    /// Related_tickets: N/A
+    private func open(_ handoff: CheckoutHandoff) {
+        switch CheckoutLauncher(handoff, policy: checkoutPolicy) {
+        case .web(let url)?:
+            checkout = .web(url)
+        case .paymentApp(let url)?:
+            openURL(url)
+            dismiss()
+        case nil:
+            toast = .resource("renewals_checkout_unverified", bundle: .module)
+        }
+    }
 }
 
 /// Renders one renewal and collects an explicit decision.
 ///
 /// Purpose: The stateless half of the screen. One branch per `RenewalDetailUiState` case: the
-/// loading indicator, the content body with the amount and the due date, the expired state after
-/// the renewal is no longer pending, and the failed state with a retry affordance driven by
-/// `SdkError.retryable`. The approve control is disabled until the mandatory fields have been
-/// reviewed, so no renewal is a single accidental tap.
+/// loading indicator, the content body with the request type, the amount and the request time,
+/// the expired state after the renewal is no longer pending, the already-decided state and the
+/// failed state with a retry affordance driven by `SdkError.retryable`. The approve control is
+/// disabled until the mandatory fields have been reviewed, so no renewal is a single accidental
+/// tap.
 ///
 /// Parameters:
 /// - `state: RenewalDetailUiState`: the whole rendering input
@@ -460,14 +492,16 @@ struct RenewalDetailRoute: View {
 /// State: stateless. Scroll position and the hold animation are `@State` inside the Screen; the
 /// renewal and the review gate are hoisted in the model.
 ///
-/// Accessibility: the amount row merges the label and the amount into one element; the approve
-/// control has a 44 pt target and a label; a disabled control states why.
+/// Accessibility: the amount row reads the request type and then the amount as one element and
+/// carries `RenewalsTags.renewalAmount`; the approve control has a 44 pt target, a label and a
+/// value that says whether the review is done and what the next activation does.
 ///
 /// Strings & Tokens: `renewals_detail_title`, `renewals_detail_approve`, `renewals_detail_deny`,
-/// `renewals_detail_review_hint`, `core_ui_retry`; tokens `spacing.md`, `spacing.lg`,
-/// `spacing.xl` and `theme.colors.onSurface` from the environment.
+/// `renewals_detail_review_hint`, `renewals_detail_requested`, `renewals_credential_fallback`,
+/// `core_ui_retry`; tokens `spacing.md`, `spacing.lg`, `spacing.xl` and
+/// `theme.colors.onSurface` from the environment.
 ///
-/// Created_on: 31st-Oct-2026
+/// Created_on: 8th-Dec-2026
 /// Created_by: Rusty
 /// Updated_on: N/A
 /// Updated_by: N/A
@@ -480,8 +514,49 @@ struct RenewalDetailScreen: View {
     let onEvent: (RenewalDetailUiEvent) -> Void
     let callbacks: RenewalsCallbacks
 
-    @SwiftUI.Environment(\\.spacing) private var spacing
-    @SwiftUI.Environment(\\.theme) private var theme
+    var body: some View {
+        RenewalDetailBody(state: state, onEvent: onEvent)
+            .navigationTitle(Text(UiText.resource("renewals_detail_title", bundle: .module)))
+            .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+/// The renewals tab root: the pending approvals and the route to each one.
+///
+/// Created_on: 8th-Dec-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: Security Lead
+/// Related_tickets: N/A
+struct RenewalsListRoute: View {
+    @State private var model: RenewalsListViewModel
+
+    init(dependencies: RenewalsDependencies, callbacks: RenewalsCallbacks) {
+        _model = State(initialValue: dependencies.makeListViewModel(callbacks: callbacks))
+    }
+
+    var body: some View {
+        RenewalsListScreen(state: model.state, onEvent: { model.onEvent($0) })
+            .task(id: model.attempt) { await model.observe() }
+    }
+}
+
+/// Renders the renewals list from its state; a row raises `.rowSelected` with its typed id.
+///
+/// Created_on: 8th-Dec-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: Security Lead
+/// Related_tickets: N/A
+struct RenewalsListScreen: View {
+    let state: RenewalsListUiState
+    let onEvent: (RenewalsListUiEvent) -> Void
 
     var body: some View {
         Group {
@@ -489,53 +564,203 @@ struct RenewalDetailScreen: View {
             case .loading:
                 ProgressView()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-            case .content(let model):
-                content(model)
-            case .expired:
-                Text(UiText.resource("renewals_detail_expired", bundle: .module).string)
-                    .accessibilityIdentifier(RenewalsTags.renewalExpired)
-            case .alreadyDecided:
-                EmptyState(
-                    message: .resource("renewals_error_already_decided", bundle: .module),
-                    actionTitle: nil,
-                    action: nil,
-                )
+            case .content(let rows):
+                List(rows) { row in
+                    Button {
+                        onEvent(.rowSelected(row.id))
+                    } label: {
+                        HStack {
+                            RenewalKindIcon(kind: row.kind)
+                            AmountRow(amount: row.amount, label: row.title)
+                        }
+                    }
+                    .accessibilityIdentifier(RenewalsTags.renewalRow)
+                }
+            case .empty:
+                EmptyState(message: .resource("renewals_list_empty", bundle: .module))
             case .failed(let message, let retryable):
-                EmptyState(
+                RenewalErrorView(
                     message: message,
-                    actionTitle: retryable ? .resource("core_ui_retry") : nil,
-                    action: retryable ? { onEvent(.retryClicked) } : nil,
+                    retryable: retryable,
+                    onRetry: { onEvent(.retryClicked) }
                 )
             }
         }
-        .navigationTitle(Text(UiText.resource("renewals_detail_title", bundle: .module).string))
-        .navigationBarTitleDisplayMode(.inline)
+        .navigationTitle(Text(UiText.resource("renewals_list_title", bundle: .module)))
+        .accessibilityIdentifier(RenewalsTags.renewalsListTitle)
+    }
+}
+
+/// One loan's renewal history: the renewal count and the route back to the loan.
+///
+/// Created_on: 8th-Dec-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: Security Lead
+/// Related_tickets: N/A
+struct RenewalHistoryRoute: View {
+    @State private var model: RenewalHistoryViewModel
+    private let loanId: LoanId?
+    private let callbacks: RenewalsCallbacks?
+
+    init(dependencies: RenewalsDependencies) {
+        self.loanId = nil
+        self.callbacks = nil
+        _model = State(initialValue: RenewalHistoryViewModel(history: dependencies.history))
     }
 
-    /// The content branch: the amount, the due date and the decision controls.
-    ///
-    /// Created_on: 31st-Oct-2026
-    /// Created_by: Rusty
-    /// Updated_on: N/A
-    /// Updated_by: N/A
-    /// Reviewed_by: Tech Lead
-    /// Review_date: N/A
-    /// Domain_expert: iOS Platform Lead
-    /// Related_tickets: N/A
-    @ViewBuilder
-    private func content(_ review: RenewalReviewUiModel) -> some View {
-        VStack(alignment: .leading, spacing: spacing.md) {
-            AmountRow(amount: review.amount, label: review.title)
-            Text(review.due.string)
-                .font(.body)
-                .foregroundStyle(theme.colors.onSurface)
-            Spacer(minLength: spacing.xl)
-            Button {
-                onEvent(.reviewAcknowledged)
-            } label: {
-                Text(UiText.resource("renewals_detail_review", bundle: .module).string)
+    init(loanId: LoanId, dependencies: RenewalsDependencies, callbacks: RenewalsCallbacks) {
+        self.loanId = loanId
+        self.callbacks = callbacks
+        _model = State(initialValue: RenewalHistoryViewModel(history: dependencies.history))
+    }
+
+    var body: some View {
+        RenewalHistoryScreen(state: model.state, loanId: loanId, callbacks: callbacks)
+            .task {
+                guard let loanId else { return }
+                await model.load(loanId: loanId)
             }
-            .accessibilityIdentifier(RenewalsTags.renewalReview)
+    }
+}
+
+/// Renders a loan's renewal count, or an honest unavailable message, and the open-loan row.
+///
+/// Created_on: 8th-Dec-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: Security Lead
+/// Related_tickets: N/A
+struct RenewalHistoryScreen: View {
+    let state: RenewalHistoryUiState
+    let loanId: LoanId?
+    let callbacks: RenewalsCallbacks?
+
+    var body: some View {
+        List {
+            switch state {
+            case .loading:
+                ProgressView()
+            case .count(let text):
+                Text(text)
+                    .accessibilityIdentifier(RenewalsTags.renewalHistoryCount)
+            case .unavailable:
+                Text(UiText.resource("renewals_history_unavailable", bundle: .module))
+            }
+            if let loanId, let callbacks {
+                RenewalHistoryRow(loanId: loanId, callbacks: callbacks)
+            }
+        }
+        .navigationTitle(Text(UiText.resource("renewals_history_title", bundle: .module)))
+    }
+}
+
+/// The detail's state switch, shared by the screen and its previews.
+///
+/// Created_on: 8th-Dec-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: Security Lead
+/// Related_tickets: N/A
+struct RenewalDetailBody: View {
+    let state: RenewalDetailUiState
+    let onEvent: (RenewalDetailUiEvent) -> Void
+
+    var body: some View {
+        switch state {
+        case .loading:
+            RenewalSkeleton()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        case .content(let review):
+            RenewalContent(review: review, onEvent: onEvent)
+        case .expired:
+            RenewalExpiredNotice()
+        case .alreadyDecided:
+            RenewalAlreadyDecidedNotice()
+        case .failed(let message, let retryable):
+            RenewalErrorView(
+                message: message,
+                retryable: retryable,
+                onRetry: { onEvent(.retryClicked) }
+            )
+        }
+    }
+}
+
+/// The review step alone, for the content case of a state.
+///
+/// Created_on: 8th-Dec-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: Security Lead
+/// Related_tickets: N/A
+struct RenewalChecklistSheet: View {
+    let state: RenewalDetailUiState
+
+    var body: some View {
+        if case .content(let review) = state {
+            RenewalChecklist(renewal: review)
+        }
+    }
+}
+
+/// The content branch: the request type and amount, the request time, the review step, the
+/// credential notice and the two decision controls.
+///
+/// Created_on: 8th-Dec-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: Security Lead
+/// Related_tickets: N/A
+struct RenewalContent: View {
+    @SwiftUI.Environment(\\.spacing) private var spacing
+    @SwiftUI.Environment(\\.theme) private var theme
+
+    let review: RenewalReviewUiModel
+    let onEvent: (RenewalDetailUiEvent) -> Void
+
+    init(
+        review: RenewalReviewUiModel,
+        onEvent: @escaping (RenewalDetailUiEvent) -> Void = { _ in }
+    ) {
+        self.review = review
+        self.onEvent = onEvent
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: spacing.md) {
+            RenewalAmountRow(model: review)
+            HStack {
+                Text(UiText.resource("renewals_detail_requested", bundle: .module))
+                Spacer()
+                Text(review.requested)
+            }
+            .font(theme.typography.body)
+            .foregroundStyle(theme.colors.onSurface)
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier(RenewalsTags.renewalRequested)
+            Spacer(minLength: spacing.xl)
+            RenewalChecklist(review: review, onEvent: onEvent)
+            if review.credentialFallback {
+                Text(UiText.resource("renewals_credential_fallback", bundle: .module))
+                    .font(theme.typography.caption)
+                    .accessibilityIdentifier(RenewalsTags.renewalCredentialNotice)
+            }
             HoldToConfirmButton(
                 title: .resource("renewals_detail_approve", bundle: .module),
                 isEnabled: review.reviewed,
@@ -552,66 +777,26 @@ struct RenewalDetailScreen: View {
         .padding(spacing.lg)
     }
 }
-
-// The renewals list and history routes and screens.
-
-struct RenewalsListRoute: View {
-    let dependencies: RenewalsDependencies
-
-    var body: some View {
-        Text(UiText.resource("renewals_list_title", bundle: .module).string)
-            .accessibilityIdentifier(RenewalsTags.renewalsListTitle)
-    }
-}
-
-struct RenewalHistoryRoute: View {
-    let loanId: LoanId?
-    let dependencies: RenewalsDependencies
-
-    init(dependencies: RenewalsDependencies) {
-        self.loanId = nil
-        self.dependencies = dependencies
-    }
-
-    init(loanId: LoanId, dependencies: RenewalsDependencies) {
-        self.loanId = loanId
-        self.dependencies = dependencies
-    }
-
-    var body: some View { EmptyView() }
-}
-
-struct RenewalHistoryScreen: View {
-    let dependencies: RenewalsDependencies
-
-    var body: some View { EmptyView() }
-}
-
-struct RenewalDetailBody: View {
-    let state: RenewalDetailUiState
-    let onEvent: (RenewalDetailUiEvent) -> Void
-
-    var body: some View { EmptyView() }
-}
-
-struct RenewalChecklistSheet: View {
-    let state: RenewalDetailUiState
-
-    var body: some View { EmptyView() }
-}
-
-struct RenewalContent: View {
-    let review: RenewalReviewUiModel
-
-    var body: some View { EmptyView() }
-}
 """
 
 receipts_output_example = """
 // Sources/{Project}FeatureReceipts/Screens/ReceiptDetailScreen.swift
 // # ReceiptDetailScreen.swift
+// Declares `ReceiptDetailScreen` for {Project}FeatureReceipts: one receipt's reference, rendered
+// from the state alone.
 //
+// ## Provides
+// - `ReceiptDetailScreen`: one receipt's reference, rendered from the state alone
+//
+// ## Related Files
+// - `folder-structures/presentation/screens.toml`: the folder rule that places this file
+// - `comment-structures/features/_template/presentation/screens/`: the comment schema of its
+//   declarations
+//
+// ## Architecture Layer: Presentation (feature)
+// ## Bounded Context: receipts
 // ## Swift Package: {Project}FeatureReceipts
+// ## Team: AI Developer
 //
 // Created_on: 31st-Oct-2026
 // Created_by: Rusty
@@ -619,15 +804,37 @@ receipts_output_example = """
 // Updated_by: N/A
 // Reviewed_by: Tech Lead
 // Review_date: N/A
-// Domain_expert: iOS Platform Lead
+// Domain_expert: Product Owner
 // Related_tickets: N/A
 //
 import SwiftUI
+import {Project}CoreUI
 
+/// One receipt's reference, rendered from the state alone.
+///
+/// Created_on: 8th-Dec-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: Product Owner
+/// Related_tickets: N/A
 struct ReceiptDetailScreen: View {
     let state: ReceiptDetailUiState
     let onEvent: (ReceiptDetailUiEvent) -> Void
 
-    var body: some View { EmptyView() }
+    var body: some View {
+        List {
+            if let receiptId = state.receiptId {
+                LabeledContent {
+                    Text(verbatim: receiptId.rawValue)
+                } label: {
+                    Text(UiText.resource("receipts_detail_reference", bundle: .module))
+                }
+            }
+        }
+        .navigationTitle(Text(UiText.resource("receipts_detail_title", bundle: .module)))
+    }
 }
 """

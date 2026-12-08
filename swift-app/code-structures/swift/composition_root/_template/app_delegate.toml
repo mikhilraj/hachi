@@ -278,6 +278,10 @@ output_example = """
 // - `{Project}AppDelegate`: the UIApplicationDelegate
 // - the notification centre delegate and the route stream the shell observes
 //
+// ## Related Files
+// - `folder-structures/composition_root/app_shell.toml`: the folder rule that places this file
+// - `comment-structures/composition_root/`: the comment schema of its declarations
+//
 // ## Architecture Layer: Composition root
 // ## Bounded Context: application
 // ## Swift Package: {Project}AppShell
@@ -295,6 +299,7 @@ output_example = """
 import UIKit
 import UserNotifications
 import {Project}CoreCommon
+import {Project}CoreSurface
 import {Project}Sdk
 
 /// The app's one `UIApplicationDelegate`.
@@ -308,10 +313,11 @@ import {Project}Sdk
 ///
 /// Launch Sequence:
 /// 1. Unless a `#if DEBUG` UI-test fixture is active, `startSdk()` runs `await
-/// {Project}Sdk.shared.initialize(config:)`.
+/// {Project}Sdk.shared.initialize(config:)` and the watch relay is created, kept and activated.
 /// 2. An initialization failure is logged once; the app continues and the shell renders the gate.
 /// 3. The notification centre delegate is assigned here, before the first scene.
-/// 4. A tap is mapped by `NotificationRouting` and sent into the route stream.
+/// 4. A tap is mapped by `NotificationRouting` and sent into the route stream; a dismissal is
+/// dropped and a repeat delivery of the same request is opened once.
 ///
 /// Failure Handling: an `initialize` failure is logged as one event and is not fatal.
 /// The SDK's own state reports a failure to `AppState`, which gates the shell; the delegate does
@@ -331,6 +337,10 @@ public final class {Project}AppDelegate: NSObject, UIApplicationDelegate,
     private let routing = NotificationRouting()
     private let routes: NotificationRouteStream
     private var startupTask: Task<Void, Never>?
+
+    /// The phone's watch relay, kept for the process lifetime once launch activated it; nil
+    /// under a UI-test fixture. The shell tells it when the member signs out.
+    private(set) static var watchRelay: WatchRelay?
 
     /// Creates the delegate with the process route stream.
     ///
@@ -370,12 +380,32 @@ public final class {Project}AppDelegate: NSObject, UIApplicationDelegate,
         #if DEBUG
         if AppLaunch.fixture() == nil {
             startSdk()
+            startWatchRelay()
         }
         #else
         startSdk()
+        startWatchRelay()
         #endif
         UNUserNotificationCenter.current().delegate = self
         return true
+    }
+
+    /// Creates, keeps and activates the phone half of the watch relay (S-20).
+    ///
+    /// Created_on: 8th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    private func startWatchRelay() {
+        let relay = WatchRelay(
+            source: .live(LiveApprovalsSurface(approvals: {Project}Sdk.shared.approvals))
+        )
+        relay.activate()
+        Self.watchRelay = relay
     }
 
     /// Runs the SDK's asynchronous initialization in one shell-owned startup task.
@@ -396,6 +426,9 @@ public final class {Project}AppDelegate: NSObject, UIApplicationDelegate,
             } catch is CancellationError {
                 return
             } catch {
+                // Debug writes the failure to OSLog. Release has no sink before the SDK is ready
+                // (its diagnostics gate takes no pre-ready entry): the SDK's `.failed` state
+                // reports the failure and gates the shell instead.
                 #if DEBUG
                 let logger = OSLogLogger()
                 #else
@@ -469,11 +502,16 @@ public final class {Project}AppDelegate: NSObject, UIApplicationDelegate,
         _ center: UNUserNotificationCenter,
         didReceive response: UNNotificationResponse
     ) async {
-        routes.send(routing.route(for: response))
+        guard let notification = routing.route(for: response) else { return }
+        routes.send(notification)
     }
 }
 
 /// The one process holder of a notification's route, from the delegate to AppState.
+///
+/// Purpose: every read of `routes` is a new subscription that replaces the previous observer, a
+/// route sent while no observer listens waits for the next one, and a repeat delivery of a
+/// request id the stream already sent is dropped, so a notification opens its route once.
 ///
 /// Created_on: 31st-Oct-2026
 /// Created_by: Rusty
@@ -483,21 +521,38 @@ public final class {Project}AppDelegate: NSObject, UIApplicationDelegate,
 /// Review_date: N/A
 /// Domain_expert: iOS Platform Lead
 /// Related_tickets: N/A
-final class NotificationRouteStream: Sendable {
+final class NotificationRouteStream {
     static let shared = NotificationRouteStream()
 
-    let routes: AsyncStream<AppRoute>
-    private let continuation: AsyncStream<AppRoute>.Continuation
+    /// How many delivered request ids are remembered for the repeat check.
+    private static let rememberedRequests = 32
 
-    private init() {
-        (routes, continuation) = AsyncStream.makeStream(
-            of: AppRoute.self,
-            bufferingPolicy: .bufferingNewest(1)
-        )
-    }
+    private let channel = EffectChannel<AppRoute>()
+    private var delivered: [String] = []
 
-    func send(_ route: AppRoute) {
-        continuation.yield(route)
+    /// A new subscription; a route that arrived while nobody listened is delivered first.
+    var routes: AsyncStream<AppRoute> { channel.subscribe() }
+
+    private init() {}
+
+    /// Sends one tapped notification's route once per request id.
+    ///
+    /// Parameters:
+    /// - `notification`: the route and the request id of the delivery.
+    ///
+    /// Created_on: 8th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    func send(_ notification: RoutedNotification) {
+        guard !delivered.contains(notification.requestId) else { return }
+        delivered.append(notification.requestId)
+        if delivered.count > Self.rememberedRequests { delivered.removeFirst() }
+        channel.send(notification.route)
     }
 }
 """

@@ -54,6 +54,51 @@ nonisolated public struct AppGroupSnapshot<Value: Codable & Sendable>: Codable, 
     }
 }
 
+nonisolated public enum AppGroupStoreError: Error, Equatable, Sendable {
+    case unsupportedSchemaVersion(found: Int)
+    case containerUnavailable
+}
+
+nonisolated private struct SchemaVersionHeader: Decodable {
+    let schemaVersion: Int
+}
+
+nonisolated private func encodeSnapshot<Value: Codable & Sendable>(_ value: Value) throws -> Data {
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.sortedKeys, .prettyPrinted]
+    encoder.dateEncodingStrategy = .custom { date, encoder in
+        var container = encoder.singleValueContainer()
+        try container.encode(snapshotDateFormatter(fractional: true).string(from: date))
+    }
+    return try encoder.encode(AppGroupSnapshot(value: value))
+}
+
+nonisolated private func decodeSnapshot<Value: Codable & Sendable>(
+    _ type: Value.Type,
+    from data: Data,
+) throws -> Value {
+    let decoder = JSONDecoder()
+    decoder.dateDecodingStrategy = .custom { decoder in
+        let text = try decoder.singleValueContainer().decode(String.self)
+        guard let date = snapshotDateFormatter(fractional: true).date(from: text)
+            ?? snapshotDateFormatter(fractional: false).date(from: text)
+        else { throw CocoaError(.coderReadCorrupt) }
+        return date
+    }
+    let header = try decoder.decode(SchemaVersionHeader.self, from: data)
+    guard header.schemaVersion == AppGroupSnapshot<Value>.currentSchemaVersion else {
+        throw AppGroupStoreError.unsupportedSchemaVersion(found: header.schemaVersion)
+    }
+    return try decoder.decode(AppGroupSnapshot<Value>.self, from: data).value
+}
+
+nonisolated private func snapshotDateFormatter(fractional: Bool) -> ISO8601DateFormatter {
+    let formatter = ISO8601DateFormatter()
+    formatter.formatOptions = fractional
+        ? [.withInternetDateTime, .withFractionalSeconds] : [.withInternetDateTime]
+    return formatter
+}
+
 nonisolated public struct AppGroupStore: Sendable {
     private let container: URL
 
@@ -61,7 +106,8 @@ nonisolated public struct AppGroupStore: Sendable {
         self.container = container
     }
 
-    public func write(_ data: Data, for key: String) throws {
+    public func write<Value: Codable & Sendable>(_ value: Value, for key: String) throws {
+        let data = try encodeSnapshot(value)
         var url = container.appending(path: key)
         try data.write(to: url, options: [.atomic, .completeFileProtection])
         var values = URLResourceValues()
@@ -69,10 +115,29 @@ nonisolated public struct AppGroupStore: Sendable {
         try url.setResourceValues(values)
     }
 
-    public func read(for key: String) throws -> Data? {
-        let url = container.appending(path: key)
-        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
-        return try Data(contentsOf: url)
+    public func read<Value: Codable & Sendable>(
+        _ type: Value.Type,
+        for key: String,
+    ) throws -> Value? {
+        let data: Data
+        do {
+            data = try Data(contentsOf: container.appending(path: key))
+        } catch let error as CocoaError where Self.isMissingFile(error) {
+            return nil
+        }
+        return try decodeSnapshot(type, from: data)
+    }
+
+    public func remove(for key: String) throws {
+        do {
+            try FileManager.default.removeItem(at: container.appending(path: key))
+        } catch let error as CocoaError where Self.isMissingFile(error) {
+            return
+        }
+    }
+
+    private static func isMissingFile(_ error: CocoaError) -> Bool {
+        error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile
     }
 }
 """
@@ -87,6 +152,14 @@ The write is atomic because an extension may read the file while the app rewrite
 `.completeFileProtection` option means the file is unreadable while the device is locked. The
 backup exclusion is set as a resource value on the URL, because it is not a `Data.WritingOptions`
 member.
+
+`write` and `read` are typed: the store wraps and unwraps the envelope itself, so no caller handles
+raw bytes and every reader passes the schema check. The reader accepts schema 1 only, the one
+defined version: 0, a negative value and a newer version all throw before the payload is decoded.
+Dates are written as ISO 8601 with milliseconds and read with or without them, so a file written by
+an earlier build still decodes. `read` and `remove` touch the file directly: only a file that does
+not exist is absent (nil, or a no-op), while a permission, lock or other read failure throws, so the
+Call Directory target cancels and keeps the directory it already holds.
 """
 
 [attributes]
@@ -121,15 +194,15 @@ constructor = "init(container:)"
 
 [[methods.common]]
 name = "write"
-signature = "func write(_ data: Data, for key: String) throws"
+signature = "func write<Value: Codable & Sendable>(_ value: Value, for key: String) throws"
 returns = "Void"
-notes = "atomic with complete file protection, then excludes the newly replaced file from iCloud backup immediately after the atomic rename (S-6 Q9)"
+notes = "wraps the value in AppGroupSnapshot at the current schema, encodes it with sorted keys and millisecond ISO 8601 dates, writes atomically with complete file protection, then excludes the newly replaced file from iCloud backup immediately after the atomic rename (S-6 Q9)"
 
 [[methods.common]]
 name = "read"
-signature = "func read(for key: String) throws -> Data?"
-returns = "Data?"
-notes = "the extension's and the feature snapshot store's read: a missing file is nil; a corrupt file or an unknown schema version throws, so the Call Directory target cancels and a DeviceActivity callback applies nothing (S-10)"
+signature = "func read<Value: Codable & Sendable>(_ type: Value.Type, for key: String) throws -> Value?"
+returns = "Value?"
+notes = "the extension's and the feature snapshot store's read: it reads the file directly, so only a file that does not exist is nil; a permission or lock failure, a corrupt file and any schema version but 1 throw before the payload is decoded, so the Call Directory target cancels and a DeviceActivity callback applies nothing (S-10)"
 
 [[methods.common]]
 name = "remove"
@@ -137,7 +210,8 @@ signature = "func remove(for key: String) throws"
 returns = "Void"
 notes = """
 Deletes the snapshot when the user turns the sharing feature off. Removal is idempotent: a missing
-file is not an error, so the caller can call it on every launch.
+file is not an error, so the caller can call it on every launch. The delete is attempted directly
+and only a file-not-found failure is suppressed; a permission failure throws.
 """
 
 [[methods.common]]
@@ -145,8 +219,9 @@ name = "encode"
 signature = "func encode<Value: Codable & Sendable>(_ value: Value) throws -> Data"
 returns = "the versioned bytes"
 notes = """
-Wraps the value in `AppGroupSnapshot`, encodes with sorted keys and an ISO 8601 date strategy, so
-two runs with the same value produce the same bytes and a diff is meaningful.
+Wraps the value in `AppGroupSnapshot`, encodes with sorted keys and ISO 8601 dates carrying
+milliseconds, so two runs with the same value produce the same bytes, a diff is meaningful and a
+sub-second instant survives the round trip.
 """
 
 [[methods.common]]
@@ -154,9 +229,11 @@ name = "decode"
 signature = "func decode<Value: Codable & Sendable>(_ type: Value.Type, from data: Data) throws -> Value"
 returns = "the payload"
 notes = """
-Reads the schema header before decoding the payload, refusing `schemaVersion > currentSchemaVersion`
-with `.unsupportedSchemaVersion`. Both readers use the writer's ISO 8601 date format. An older
-version is read field by field with defaults, never by a blind `JSONDecoder` into the newest type.
+Reads the schema header before decoding the payload and accepts only `currentSchemaVersion`, the
+one defined version (1): 0, a negative value and a newer version throw `.unsupportedSchemaVersion`.
+Both readers share this decoder, which reads an ISO 8601 date with or without fractional seconds.
+When a second version exists, an older one is read field by field with defaults, never by a blind
+`JSONDecoder` into the newest type.
 """
 
 [concurrency]
@@ -242,7 +319,9 @@ checks = ["Round-trip a protected snapshot in a temporary container and reject a
 cases = [
     "the App Group container is nil when the entitlement is missing; Debug fails with a named error",
     "the file is missing on the extension's first launch; read returns nil and the extension shows its default",
-    "the file was written by a newer schema; decode throws unsupportedSchemaVersion and the extension keeps its last good value",
+    "the file was written by a newer schema, or carries 0 or a negative version; decode throws unsupportedSchemaVersion before the payload and the extension keeps its last good value",
+    "the file exists but cannot be read (permission or lock); read throws instead of returning nil, so the Call Directory target keeps its last good directory",
+    "a date was written with milliseconds by this build or without them by an earlier one; both decode",
     "the device is locked; a .complete file cannot be read, and the extension retries on the next refresh",
     "a write is interrupted; the atomic write leaves the old file intact",
     "the user disables sharing; remove deletes the file and a second remove is a no-op",
@@ -264,6 +343,11 @@ output_example = """
 // - `AppGroupStore`: the atomic, protected store
 // - `AppGroupSnapshot`: the versioned envelope
 // - `AppGroupStoreError`: the two failures a reader must handle
+//
+// ## Related Files
+// - `folder-structures/preferences/app_group.toml`: the folder rule that places this file
+// - `comment-structures/core/_template/preferences/app_group/`: the comment schema of its
+//   declarations
 //
 // ## Architecture Layer: Preferences
 // ## Bounded Context: app preferences
@@ -350,18 +434,43 @@ nonisolated private struct SchemaVersionHeader: Decodable {
     let schemaVersion: Int
 }
 
-/// Rejects newer snapshots before decoding the value with the writer's date format.
+/// Encodes one envelope with sorted keys and ISO 8601 dates that keep milliseconds.
+nonisolated private func encodeSnapshot<Value: Codable & Sendable>(_ value: Value) throws -> Data {
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.sortedKeys, .prettyPrinted]
+    encoder.dateEncodingStrategy = .custom { date, encoder in
+        var container = encoder.singleValueContainer()
+        try container.encode(snapshotDateFormatter(fractional: true).string(from: date))
+    }
+    return try encoder.encode(AppGroupSnapshot(value: value))
+}
+
+/// Accepts schema 1 only, then decodes the payload; a date may carry milliseconds or not.
 nonisolated private func decodeSnapshot<Value: Codable & Sendable>(
     _ type: Value.Type,
     from data: Data,
 ) throws -> Value {
     let decoder = JSONDecoder()
-    decoder.dateDecodingStrategy = .iso8601
+    decoder.dateDecodingStrategy = .custom { decoder in
+        let text = try decoder.singleValueContainer().decode(String.self)
+        guard let date = snapshotDateFormatter(fractional: true).date(from: text)
+            ?? snapshotDateFormatter(fractional: false).date(from: text)
+        else { throw CocoaError(.coderReadCorrupt) }
+        return date
+    }
     let header = try decoder.decode(SchemaVersionHeader.self, from: data)
-    guard header.schemaVersion <= AppGroupSnapshot<Value>.currentSchemaVersion else {
+    guard header.schemaVersion == AppGroupSnapshot<Value>.currentSchemaVersion else {
         throw AppGroupStoreError.unsupportedSchemaVersion(found: header.schemaVersion)
     }
     return try decoder.decode(AppGroupSnapshot<Value>.self, from: data).value
+}
+
+/// A fresh ISO 8601 internet date-time formatter, with or without fractional seconds.
+nonisolated private func snapshotDateFormatter(fractional: Bool) -> ISO8601DateFormatter {
+    let formatter = ISO8601DateFormatter()
+    formatter.formatOptions = fractional
+        ? [.withInternetDateTime, .withFractionalSeconds] : [.withInternetDateTime]
+    return formatter
 }
 
 /// The app-group file store: one atomic, protected file per key.
@@ -421,10 +530,7 @@ nonisolated public struct AppGroupStore: Sendable {
     /// Domain_expert: iOS Platform Lead
     /// Related_tickets: N/A
     public func write<Value: Codable & Sendable>(_ value: Value, for key: String) throws {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys, .prettyPrinted]
-        encoder.dateEncodingStrategy = .iso8601
-        let data = try encoder.encode(AppGroupSnapshot(value: value))
+        let data = try encodeSnapshot(value)
         var url = container.appending(path: key)
         try data.write(to: url, options: [.atomic, .completeFileProtection])
         var values = URLResourceValues()
@@ -432,13 +538,16 @@ nonisolated public struct AppGroupStore: Sendable {
         try url.setResourceValues(values)
     }
 
-    /// Reads one payload, refusing a newer schema.
+    /// Reads one payload, accepting schema 1 only.
     ///
     /// Parameters:
     /// - `type`: the payload type the caller expects.
     /// - `key`: the file name, from `AppGroupKeys`.
     ///
     /// Returns: the payload, or nil when the file does not exist.
+    ///
+    /// Throws: a permission or lock failure, a corrupt file or any schema version but 1, so the
+    /// caller keeps its last good value instead of treating an unreadable file as empty.
     ///
     /// Created_on: 31st-Oct-2026
     /// Created_by: Rusty
@@ -452,13 +561,16 @@ nonisolated public struct AppGroupStore: Sendable {
         _ type: Value.Type,
         for key: String,
     ) throws -> Value? {
-        let url = container.appending(path: key)
-        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
-        let data = try Data(contentsOf: url)
+        let data: Data
+        do {
+            data = try Data(contentsOf: container.appending(path: key))
+        } catch let error as CocoaError where Self.isMissingFile(error) {
+            return nil
+        }
         return try decodeSnapshot(type, from: data)
     }
 
-    /// Removes one snapshot; a missing file is not an error.
+    /// Removes one snapshot; a missing file is not an error, a permission failure is.
     ///
     /// Parameters:
     /// - `key`: the file name, from `AppGroupKeys`.
@@ -472,9 +584,16 @@ nonisolated public struct AppGroupStore: Sendable {
     /// Domain_expert: iOS Platform Lead
     /// Related_tickets: N/A
     public func remove(for key: String) throws {
-        let url = container.appending(path: key)
-        guard FileManager.default.fileExists(atPath: url.path) else { return }
-        try FileManager.default.removeItem(at: url)
+        do {
+            try FileManager.default.removeItem(at: container.appending(path: key))
+        } catch let error as CocoaError where Self.isMissingFile(error) {
+            return
+        }
+    }
+
+    /// True only for a file that does not exist; a permission or lock failure is not missing.
+    private static func isMissingFile(_ error: CocoaError) -> Bool {
+        error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile
     }
 }
 

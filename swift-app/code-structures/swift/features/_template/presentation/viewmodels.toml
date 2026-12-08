@@ -292,6 +292,11 @@ output_example = """
 // - `RenewalDetailViewModel`: the screen's only mutating entry point
 // - `effects`: the one-off effects the Route consumes
 //
+// ## Related Files
+// - `folder-structures/presentation/viewmodels.toml`: the folder rule that places this file
+// - `comment-structures/features/_template/presentation/viewmodels/`: the comment schema of its
+//   declarations
+//
 // ## Architecture Layer: Presentation (feature)
 // ## Bounded Context: renewals
 // ## Swift Package: {Project}FeatureRenewals
@@ -303,12 +308,13 @@ output_example = """
 // Updated_by: N/A
 // Reviewed_by: Tech Lead
 // Review_date: N/A
-// Domain_expert: iOS Platform Lead
+// Domain_expert: Security Lead
 // Related_tickets: N/A
 //
 import Foundation
 import Observation
 import {Project}CoreCommon
+import {Project}CoreSurface
 import {Project}CoreUI
 import {Project}Sdk
 
@@ -319,17 +325,20 @@ import {Project}Sdk
 /// logs one line per failure with the code and correlation id. No view, no navigation and no
 /// second source of truth live here.
 ///
-/// UI State: `RenewalDetailUiState`, starting at `.loading`.
+/// UI State: `RenewalDetailUiState`, starting at `.loading`. Every read and decision takes a new
+/// generation, and a result is applied only while its generation is still the newest, so an older
+/// read can never overwrite a newer one.
 ///
 /// Events Handled:
 /// - `reviewAcknowledged`: sets the review flag on the content case, no SDK call
-/// - `approveConfirmed`: one decision call, then `.dismiss`
+/// - `approveConfirmed`: the device credential when the sign-off requires it, then one decision
+///   call; the state becomes `.alreadyDecided` before `.openCheckout` or `.dismiss` is emitted
 /// - `denyClicked`: one decision call with the deny outcome, then `.dismiss`
 /// - `retryClicked`: reads the renewal again from `.failed`
-/// - `disappeared`: finishes the effect stream
+/// - `disappeared`: finishes the current effect subscription
 ///
 /// Effects Emitted:
-/// - `openCheckout`: after a decision that leaves a fine to pay
+/// - `openCheckout`: after an approval that leaves a payment to complete
 /// - `showMessage`: a non-blocking failure the screen keeps showing
 /// - `dismiss`: after a decision the Route pops the screen
 ///
@@ -337,34 +346,39 @@ import {Project}Sdk
 ///
 /// Isolation: `@MainActor`; an SDK call is awaited, never dispatched to a detached task.
 ///
-/// Cancellation: the Route's `.task` cancels `load()`; a cancelled read leaves the state as it
-/// was and emits nothing.
+/// Cancellation: the Route's `.task` cancels `load()`; a cancelled read restores the state it
+/// replaced and emits nothing. A decision that returned its receipt is applied even when the task
+/// was cancelled meanwhile; a decision whose outcome is uncertain re-reads the pending approvals
+/// before the control is offered again.
 ///
-/// Created_on: 31st-Oct-2026
+/// Created_on: 8th-Dec-2026
 /// Created_by: Rusty
 /// Updated_on: N/A
 /// Updated_by: N/A
 /// Reviewed_by: Tech Lead
 /// Review_date: N/A
-/// Domain_expert: iOS Platform Lead
+/// Domain_expert: Security Lead
 /// Related_tickets: N/A
 @Observable @MainActor
 final class RenewalDetailViewModel {
     /// Everything the Screen renders.
     private(set) var state: RenewalDetailUiState = .loading
 
-    /// The one-off effects; each is delivered once.
-    var effects: AsyncStream<RenewalDetailUiEffect> { effectStream }
+    /// The one-off effects: every read is a new subscription that replaces the previous one, and
+    /// an effect sent while no Route observes waits for the next subscription.
+    var effects: AsyncStream<RenewalDetailUiEffect> { effectChannel.subscribe() }
 
     private let detail: RenewalDetailSource
     private let mapper: RenewalsUiMapper
     private let messages: RenewalsErrorMessages
     private let logger: Logger
+    private let credential: DeviceCredentialGate
+    private let userRequiresCredential: @MainActor @Sendable () -> Bool
+    private let onSignInRequired: @MainActor @Sendable () -> Void
     private var currentId: ApprovalId?
+    private var generation = 0
 
-    @ObservationIgnored private let effectStream: AsyncStream<RenewalDetailUiEffect>
-    @ObservationIgnored private let effectContinuation:
-        AsyncStream<RenewalDetailUiEffect>.Continuation
+    @ObservationIgnored private let effectChannel = EffectChannel<RenewalDetailUiEffect>()
 
     /// Builds the model over the feature's dependencies.
     ///
@@ -373,49 +387,67 @@ final class RenewalDetailViewModel {
     /// - `mapper`: The pure UI mapper with injected formatters.
     /// - `messages`: The feature's error table.
     /// - `logger`: The app's logging port.
+    /// - `credential`: The device-credential check of a priced or opted-in sign-off.
     ///
-    /// Created_on: 31st-Oct-2026
+    /// Created_on: 8th-Dec-2026
     /// Created_by: Rusty
     /// Updated_on: N/A
     /// Updated_by: N/A
     /// Reviewed_by: Tech Lead
     /// Review_date: N/A
-    /// Domain_expert: iOS Platform Lead
+    /// Domain_expert: Security Lead
     /// Related_tickets: N/A
     convenience init(
         circulation: ApprovalsSurface,
         mapper: RenewalsUiMapper = .live,
         messages: RenewalsErrorMessages,
-        logger: Logger
+        logger: Logger,
+        credential: DeviceCredentialGate = .live
     ) {
         self.init(
             detail: RenewalDetailSource(circulation: circulation),
             mapper: mapper,
             messages: messages,
-            logger: logger
+            logger: logger,
+            credential: credential
         )
     }
 
+    /// Builds the model over the read, the decision and the gates the Route hands in.
+    ///
+    /// Parameters:
+    /// - `detail`: The review read and the decision call.
+    /// - `mapper`: The pure UI mapper with injected formatters.
+    /// - `messages`: The feature's error table.
+    /// - `logger`: The app's logging port.
+    /// - `credential`: The device-credential check of a priced or opted-in sign-off.
+    /// - `userRequiresCredential`: Whether the user asked for the check on every sign-off.
+    /// - `onSignInRequired`: Called when the SDK reports `UNAUTHENTICATED` or `TOKEN_EXPIRED`.
+    ///
+    /// Created_on: 8th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Security Lead
+    /// Related_tickets: N/A
     init(
         detail: RenewalDetailSource,
         mapper: RenewalsUiMapper = .live,
         messages: RenewalsErrorMessages,
-        logger: Logger
+        logger: Logger,
+        credential: DeviceCredentialGate = .live,
+        userRequiresCredential: @escaping @MainActor @Sendable () -> Bool = { false },
+        onSignInRequired: @escaping @MainActor @Sendable () -> Void = {}
     ) {
         self.detail = detail
         self.mapper = mapper
         self.messages = messages
         self.logger = logger
-        let (stream, continuation) = AsyncStream.makeStream(
-            of: RenewalDetailUiEffect.self,
-            bufferingPolicy: .bufferingNewest(1)
-        )
-        self.effectStream = stream
-        self.effectContinuation = continuation
-    }
-
-    isolated deinit {
-        effectContinuation.finish()
+        self.credential = credential
+        self.userRequiresCredential = userRequiresCredential
+        self.onSignInRequired = onSignInRequired
     }
 
     /// Handles one intent from the Screen.
@@ -423,13 +455,13 @@ final class RenewalDetailViewModel {
     /// Parameters:
     /// - `event`: The control the librarian used.
     ///
-    /// Created_on: 31st-Oct-2026
+    /// Created_on: 8th-Dec-2026
     /// Created_by: Rusty
     /// Updated_on: N/A
     /// Updated_by: N/A
     /// Reviewed_by: Tech Lead
     /// Review_date: N/A
-    /// Domain_expert: iOS Platform Lead
+    /// Domain_expert: Security Lead
     /// Related_tickets: N/A
     func onEvent(_ event: RenewalDetailUiEvent) async throws {
         switch event {
@@ -439,11 +471,11 @@ final class RenewalDetailViewModel {
             guard let id = currentId else { return }
             try await load(id: id)
         case .approveConfirmed:
-            try await decide(.approved)
+            try await approve()
         case .denyClicked:
             try await decide(.denied)
         case .disappeared:
-            effectContinuation.finish()
+            effectChannel.finish()
         }
     }
 
@@ -452,21 +484,23 @@ final class RenewalDetailViewModel {
     /// Parameters:
     /// - `id`: The renewal the Route was opened with.
     ///
-    /// Created_on: 31st-Oct-2026
+    /// Created_on: 8th-Dec-2026
     /// Created_by: Rusty
     /// Updated_on: N/A
     /// Updated_by: N/A
     /// Reviewed_by: Tech Lead
     /// Review_date: N/A
-    /// Domain_expert: iOS Platform Lead
+    /// Domain_expert: Security Lead
     /// Related_tickets: N/A
     func load(id: ApprovalId) async throws {
         try Task.checkCancellation()
+        let token = nextGeneration()
         currentId = id
         let previousState = state
         state = .loading
         do {
             let review = try await detail.read(id)
+            guard token == generation else { return }
             try Task.checkCancellation()
             guard let review else {
                 state = .expired
@@ -474,11 +508,40 @@ final class RenewalDetailViewModel {
             }
             state = .content(mapper.map(id: id, review: review))
         } catch let error as CancellationError {
-            state = previousState
+            if token == generation { state = previousState }
             throw error
         } catch {
+            guard token == generation else { return }
             fail(error)
         }
+    }
+
+    /// Asks for the device credential when the sign-off requires it, then approves.
+    ///
+    /// Created_on: 8th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Security Lead
+    /// Related_tickets: N/A
+    private func approve() async throws {
+        guard case .content(let renewal) = state, renewal.reviewed else { return }
+        let required = renewal.requiresCredential || userRequiresCredential()
+        if required, !renewal.credentialFallback {
+            let token = nextGeneration()
+            let reason = UiText.resource("renewals_credential_reason", bundle: .module).string
+            let confirmed = await credential.evaluate(reason)
+            guard token == generation, case .content(let current) = state, current.id == renewal.id
+            else { return }
+            guard confirmed else {
+                // D18: a failed or unavailable credential falls back to the hold with a notice.
+                state = .content(current.withCredentialFallback())
+                return
+            }
+        }
+        try await decide(.approved)
     }
 
     /// Sends one decision and emits the effect the Route consumes.
@@ -486,53 +549,94 @@ final class RenewalDetailViewModel {
     /// Parameters:
     /// - `outcome`: The decision the librarian confirmed.
     ///
-    /// Created_on: 31st-Oct-2026
+    /// Created_on: 8th-Dec-2026
     /// Created_by: Rusty
     /// Updated_on: N/A
     /// Updated_by: N/A
     /// Reviewed_by: Tech Lead
     /// Review_date: N/A
-    /// Domain_expert: iOS Platform Lead
+    /// Domain_expert: Security Lead
     /// Related_tickets: N/A
     private func decide(_ outcome: ApprovalDecision) async throws {
         guard case .content(let renewal) = state else { return }
         if outcome == .approved, !renewal.reviewed { return }
         try Task.checkCancellation()
-        let previousState = state
+        let token = nextGeneration()
         state = .loading
+        let receipt: RenewalDetailSource.Receipt
         do {
-            let receipt = try await detail.decide(renewal.id, outcome)
-            let actionKind = outcome == .approved ? "approve" : "deny"
-            try Task.checkCancellation()
-            logger.info(LogEvents.approvalDecisionSent, [
-                .actionKind(actionKind),
-                .correlationId(receipt.correlationId),
-            ])
-            if let handoff = receipt.handoff {
-                effectContinuation.yield(.openCheckout(handoff))
-            } else {
-                effectContinuation.yield(.dismiss)
-            }
-        } catch let error as CancellationError {
-            state = previousState
-            throw error
+            receipt = try await detail.decide(renewal.id, outcome)
         } catch {
-            fail(error)
+            await recover(from: error, renewal: renewal, token: token)
+            if error is CancellationError { throw error }
+            return
+        }
+        // The receipt is the committed decision: it is applied even when the task was cancelled
+        // while the call ran, so the same decision is never offered again.
+        logger.info(LogEvents.approvalDecisionSent, [
+            .actionKind(outcome == .approved ? .approve : .deny),
+            .correlationId(receipt.correlationId),
+        ])
+        if token == generation { state = .alreadyDecided }
+        if let handoff = receipt.handoff {
+            effectChannel.send(.openCheckout(handoff))
+        } else {
+            effectChannel.send(.dismiss)
         }
     }
 
-    /// Maps a failure, logs it once and moves to the failed, expired or already-decided state.
+    /// Settles a decision call that threw: a definite failure maps to its state, while a
+    /// cancelled, timed-out or unknown outcome re-reads the pending approvals first, because the
+    /// decision may already be recorded.
     ///
     /// Parameters:
-    /// - `error`: The error the surface threw.
+    /// - `error`: The error the decision call threw.
+    /// - `renewal`: The content the decision was made on.
+    /// - `token`: The decision's generation.
     ///
-    /// Created_on: 31st-Oct-2026
+    /// Created_on: 8th-Dec-2026
     /// Created_by: Rusty
     /// Updated_on: N/A
     /// Updated_by: N/A
     /// Reviewed_by: Tech Lead
     /// Review_date: N/A
-    /// Domain_expert: iOS Platform Lead
+    /// Domain_expert: Security Lead
+    /// Related_tickets: N/A
+    private func recover(from error: Error, renewal: RenewalReviewUiModel, token: Int) async {
+        guard token == generation else { return }
+        guard Self.isUncertain(error) else {
+            fail(error)
+            return
+        }
+        let detail = detail
+        let reread = await Task { try await detail.read(renewal.id) }.result
+        guard token == generation else { return }
+        switch reread {
+        case .success(.some(let review)):
+            state = .content(mapper.map(id: renewal.id, review: review))
+            if let sdkError = error as? SdkError {
+                effectChannel.send(.showMessage(messages.text(for: sdkError.code)))
+            }
+        case .success(.none):
+            state = .alreadyDecided
+        case .failure(let rereadError):
+            fail(rereadError)
+        }
+    }
+
+    /// Maps a failure, logs it once and moves to the failed, expired or already-decided state;
+    /// a sign-in code is dispatched to the shell before any other mapping.
+    ///
+    /// Parameters:
+    /// - `error`: The error the surface threw.
+    ///
+    /// Created_on: 8th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Security Lead
     /// Related_tickets: N/A
     private func fail(_ error: Error) {
         let sdkError = error as? SdkError
@@ -540,6 +644,11 @@ final class RenewalDetailViewModel {
         logger.error(LogEvents.approvalDecisionFailed, [
             .errorCode(code),
         ])
+        if Self.signInCodes.contains(code) {
+            state = .failed(message: messages.text(for: code), retryable: false)
+            onSignInRequired()
+            return
+        }
         if code == ErrorCodes.renewalTimeBoxEnded {
             state = .expired
             return
@@ -551,47 +660,271 @@ final class RenewalDetailViewModel {
         let text = messages.text(for: code)
         state = .failed(message: text, retryable: sdkError?.retryable ?? false)
     }
+
+    /// Starts a new generation; only the newest generation may write the state.
+    ///
+    /// Created_on: 8th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Security Lead
+    /// Related_tickets: N/A
+    private func nextGeneration() -> Int {
+        generation += 1
+        return generation
+    }
+
+    /// The two codes that end the session: the shell shows sign-in instead of an error.
+    private static let signInCodes: Set<ErrorCode> = [
+        ErrorCodes.unauthenticated,
+        ErrorCodes.tokenExpired,
+    ]
+
+    /// True when a decision call may have been recorded although it threw.
+    ///
+    /// Parameters:
+    /// - `error`: The error the decision call threw.
+    ///
+    /// Created_on: 8th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Security Lead
+    /// Related_tickets: N/A
+    private static func isUncertain(_ error: Error) -> Bool {
+        if error is CancellationError { return true }
+        guard let sdkError = error as? SdkError else { return true }
+        if signInCodes.contains(sdkError.code) { return false }
+        return sdkError.retryable || sdkError.code == ErrorCodes.internal
+    }
 }
 
-/// The renewals list's view model; the dependencies value is the feature's only view of the SDK.
+/// The renewals list's view model: the tab root's rows and its one navigation intent.
 ///
-/// Created_on: 31st-Oct-2026
+/// Purpose: observes the pending approvals through the feature's list source and maps them to
+/// the same display rows the detail renders. A selected row opens the detail through the shell's
+/// callback; a session-ending code asks the shell for a new sign-in before any message is shown.
+///
+/// Created_on: 8th-Dec-2026
 /// Created_by: Rusty
 /// Updated_on: N/A
 /// Updated_by: N/A
 /// Reviewed_by: Tech Lead
 /// Review_date: N/A
-/// Domain_expert: iOS Platform Lead
+/// Domain_expert: Security Lead
 /// Related_tickets: N/A
 @Observable
 @MainActor
 final class RenewalsListViewModel {
-    private let circulation: ApprovalsSurface
+    /// Everything the list renders.
+    private(set) var state: RenewalsListUiState = .loading
+
+    /// Incremented by Retry; the Route restarts its observation when it changes.
+    private(set) var attempt: Int = 0
+
+    private let list: RenewalsListSource
+    private let mapper: RenewalsUiMapper
     private let messages: RenewalsErrorMessages
     private let logger: Logger
     private let callbacks: RenewalsCallbacks
 
+    /// Builds the model over the feature's dependencies.
+    ///
+    /// Parameters:
+    /// - `list`: The source of the pending approvals the list renders.
+    /// - `mapper`: The display mapper.
+    /// - `messages`: The feature's error table.
+    /// - `logger`: The app's logging port.
+    /// - `callbacks`: The shell's navigation closures.
+    ///
+    /// Created_on: 8th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Security Lead
+    /// Related_tickets: N/A
     init(
-        circulation: ApprovalsSurface,
+        list: RenewalsListSource,
+        mapper: RenewalsUiMapper,
         messages: RenewalsErrorMessages,
         logger: Logger,
         callbacks: RenewalsCallbacks
     ) {
-        self.circulation = circulation
+        self.list = list
+        self.mapper = mapper
         self.messages = messages
         self.logger = logger
         self.callbacks = callbacks
     }
+
+    /// Observes the pending approvals until the Route's task is cancelled.
+    ///
+    /// Created_on: 8th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Security Lead
+    /// Related_tickets: N/A
+    func observe() async {
+        state = .loading
+        for await update in list.updates() {
+            guard !Task.isCancelled else { return }
+            apply(update)
+        }
+    }
+
+    /// Handles one intent from the list.
+    ///
+    /// Parameters:
+    /// - `event`: The row or the retry the user chose.
+    ///
+    /// Created_on: 8th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Security Lead
+    /// Related_tickets: N/A
+    func onEvent(_ event: RenewalsListUiEvent) {
+        switch event {
+        case .rowSelected(let approvalId):
+            callbacks.onOpenRenewal(approvalId)
+        case .retryClicked:
+            attempt += 1
+        }
+    }
+
+    /// Maps one value of the pending-approval stream to the list state.
+    ///
+    /// Parameters:
+    /// - `update`: The list source's update.
+    ///
+    /// Created_on: 8th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Security Lead
+    /// Related_tickets: N/A
+    func apply(_ update: RenewalsListUpdate) {
+        switch update {
+        case .loading:
+            state = .loading
+        case .loaded(let rows):
+            state = rows.isEmpty
+                ? .empty
+                : .content(rows.map { mapper.map(id: $0.id, review: $0.review) })
+        case .failed(let error):
+            logger.error(LogEvents.approvalsLoadFailed, [.errorCode(error.code)])
+            if error.code == ErrorCodes.unauthenticated || error.code == ErrorCodes.tokenExpired {
+                callbacks.onSignInRequired()
+            }
+            state = .failed(message: messages.text(for: error.code), retryable: error.retryable)
+        }
+    }
 }
 
+/// The renewal history's view model: one loan's renewal count.
+///
+/// Purpose: reads how many times the loan was renewed and renders it through the counted catalog
+/// entry, so the plural follows the display locale; a loan the desk does not list reads as
+/// unavailable, never as a zero.
+///
+/// Created_on: 8th-Dec-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: Security Lead
+/// Related_tickets: N/A
+@Observable
+@MainActor
+final class RenewalHistoryViewModel {
+    /// Everything the history screen renders.
+    private(set) var state: RenewalHistoryUiState = .loading
 
+    private let history: RenewalHistorySource
+
+    /// Builds the model over the history source.
+    ///
+    /// Parameters:
+    /// - `history`: The loan renewal count source.
+    ///
+    /// Created_on: 8th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Security Lead
+    /// Related_tickets: N/A
+    init(history: RenewalHistorySource) {
+        self.history = history
+    }
+
+    /// Reads the loan's renewal count.
+    ///
+    /// Parameters:
+    /// - `loanId`: The loan whose history is shown.
+    ///
+    /// Created_on: 8th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Security Lead
+    /// Related_tickets: N/A
+    func load(loanId: LoanId) async {
+        do {
+            guard let count = try await history.renewals(loanId) else {
+                state = .unavailable
+                return
+            }
+            let text = UiText.resource(
+                "renewals_history_count", count: Int64(count), bundle: .module
+            )
+            state = .count(text)
+        } catch is CancellationError {
+            return
+        } catch {
+            state = .unavailable
+        }
+    }
+}
 """
 
 receipts_output_example = """
 // Sources/{Project}FeatureReceipts/ViewModels/ReceiptDetailViewModel.swift
 // # ReceiptDetailViewModel.swift
+// Declares `ReceiptDetailUiState`, `ReceiptDetailUiEvent` and `ReceiptDetailViewModel` for
+// {Project}FeatureReceipts: the receipt detail screen's state.
 //
+// ## Provides
+// - `ReceiptDetailUiState`: the receipt detail screen's state
+// - `ReceiptDetailUiEvent`: the receipt detail screen's one intent
+// - `ReceiptDetailViewModel`: the receipt detail's view model
+//
+// ## Related Files
+// - `folder-structures/presentation/viewmodels.toml`: the folder rule that places this file
+// - `comment-structures/features/_template/presentation/viewmodels/`: the comment schema of its
+//   declarations
+//
+// ## Architecture Layer: Presentation (feature)
+// ## Bounded Context: receipts
 // ## Swift Package: {Project}FeatureReceipts
+// ## Team: AI Developer
 //
 // Created_on: 31st-Oct-2026
 // Created_by: Rusty
@@ -599,7 +932,7 @@ receipts_output_example = """
 // Updated_by: N/A
 // Reviewed_by: Tech Lead
 // Review_date: N/A
-// Domain_expert: iOS Platform Lead
+// Domain_expert: Product Owner
 // Related_tickets: N/A
 //
 import Observation
@@ -613,7 +946,7 @@ import {Project}Sdk
 /// Updated_by: N/A
 /// Reviewed_by: Tech Lead
 /// Review_date: N/A
-/// Domain_expert: iOS Platform Lead
+/// Domain_expert: Product Owner
 /// Related_tickets: N/A
 struct ReceiptDetailUiState: Equatable, Sendable {
     var receiptId: ReceiptId?
@@ -627,7 +960,7 @@ struct ReceiptDetailUiState: Equatable, Sendable {
 /// Updated_by: N/A
 /// Reviewed_by: Tech Lead
 /// Review_date: N/A
-/// Domain_expert: iOS Platform Lead
+/// Domain_expert: Product Owner
 /// Related_tickets: N/A
 enum ReceiptDetailUiEvent: Sendable {
     case load
@@ -641,15 +974,57 @@ enum ReceiptDetailUiEvent: Sendable {
 /// Updated_by: N/A
 /// Reviewed_by: Tech Lead
 /// Review_date: N/A
-/// Domain_expert: iOS Platform Lead
+/// Domain_expert: Product Owner
 /// Related_tickets: N/A
 @Observable
 @MainActor
 final class ReceiptDetailViewModel {
-    private(set) var state: ReceiptDetailUiState = .init()
+    private(set) var state: ReceiptDetailUiState
 
-    func onEvent(_ event: ReceiptDetailUiEvent) async throws {}
+    /// Builds the model over the receipt the notification or the list named.
+    ///
+    /// Parameters:
+    /// - `receiptId`: the receipt to show; nil until one is chosen.
+    ///
+    /// Created_on: 8th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Product Owner
+    /// Related_tickets: N/A
+    init(receiptId: ReceiptId? = nil) {
+        state = ReceiptDetailUiState(receiptId: receiptId)
+    }
 
+    /// Handles one intent; loading keeps the typed id the model was built with.
+    ///
+    /// Created_on: 8th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Product Owner
+    /// Related_tickets: N/A
+    func onEvent(_ event: ReceiptDetailUiEvent) async throws {
+        switch event {
+        case .load:
+            try Task.checkCancellation()
+        }
+    }
+
+    /// Loads the receipt the model was built with.
+    ///
+    /// Created_on: 8th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Product Owner
+    /// Related_tickets: N/A
     func load() async throws {
         try await onEvent(.load)
     }

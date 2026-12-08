@@ -58,7 +58,7 @@ buffering_policy = """
 every AsyncStream names .bufferingNewest(n), .bufferingOldest(n) or .unbounded with a reason
 """
 timeout_semantics = """
-withTimeout throws a typed timeout and cancels the child task; no semaphore and no race of two unstructured tasks
+withTimeout throws a typed timeout and cancels the child task, and it checks the caller's cancellation before the race and again before returning the winner; no semaphore and no race of two unstructured tasks
 """
 no_dispatch = """
 no DispatchQueue and no OperationQueue; a background call is a nonisolated decision, not a queue
@@ -71,7 +71,7 @@ A file of this category that breaks the rule above is a defect the compliance sc
 
 [worked_examples]
 stream = "effects uses .bufferingNewest(1) so a re-delivered message cannot queue twice."
-timeout = "A read timeout throws TimeoutError and cancels the surface task."
+timeout = "A read timeout throws TimeoutError.timedOut and cancels the surface task; a caller cancelled before the race or before the winner returns gets CancellationError."
 
 [enforcement]
 compliance_scan = "Scan the concurrency helpers and every use. Check structured concurrency, preserved cancellation, a stated buffering policy and a cancelling timeout. Flag Task.detached, DispatchQueue, a swallowed cancellation and a stream without a policy. Report each site."
@@ -103,11 +103,13 @@ code = '''
 func withTimeout<T: Sendable>(
     _ duration: Duration, operation: @escaping @Sendable () async throws -> T
 ) async throws -> T {
-    try await withThrowingTaskGroup(of: T.self) { group in
+    try Task.checkCancellation()
+    return try await withThrowingTaskGroup(of: T.self) { group in
         group.addTask { try await operation() }
-        group.addTask { try await Task.sleep(for: duration); throw TimeoutError() }
+        group.addTask { try await Task.sleep(for: duration); throw TimeoutError.timedOut }
         defer { group.cancelAll() }
-        guard let value = try await group.next() else { throw TimeoutError() }
+        guard let value = try await group.next() else { throw TimeoutError.timedOut }
+        try Task.checkCancellation()
         return value
     }
 }

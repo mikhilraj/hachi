@@ -304,6 +304,10 @@ output_example = """
 // - `RootScene`: the app's one scene
 // - `RootScene.content`: the gate switch over AppGate
 //
+// ## Related Files
+// - `folder-structures/composition_root/app_shell.toml`: the folder rule that places this file
+// - `comment-structures/composition_root/`: the comment schema of its declarations
+//
 // ## Architecture Layer: Composition root
 // ## Bounded Context: application
 // ## Swift Package: {Project}AppShell
@@ -353,6 +357,30 @@ nonisolated enum AppLaunchFixture: String, Sendable {
         return (1...500).map { LoanId(rawValue: "LN-\\($0)")! }
     }
 
+    /// The pending approval the signed-in fixtures list at the renewals tab root.
+    @MainActor
+    var renewalList: RenewalsListSource {
+        let rows: [(id: ApprovalId, review: RenewalDetailSource.Review)]
+        switch self {
+        case .signedIn, .renewalExpired:
+            rows = [(Self.approvalId, (.renew, nil, Timestamp(unixMillis: 1_793_404_800_000)))]
+        case .onboarding, .tabs, .loansMany, .updateRequired, .offline:
+            rows = []
+        }
+        return RenewalsListSource {
+            AsyncStream { continuation in
+                continuation.yield(.loaded(rows))
+                continuation.finish()
+            }
+        }
+    }
+
+    /// The scripted SDK events: the offline fixture reports the connectivity loss the live
+    /// source derives from an `OFFLINE` read.
+    var events: AppEventSource {
+        self == .offline ? .fixed([.connectivityChanged(false)]) : .fixed([])
+    }
+
     @MainActor
     var detail: RenewalDetailSource {
         let pending = self == .signedIn
@@ -383,11 +411,9 @@ nonisolated enum AppLaunchFixture: String, Sendable {
     func configure(_ state: AppState) {
         switch self {
         case .signedIn, .renewalExpired:
+            // The UI test enters from the renewals tab root and opens the row itself.
             state.selectTab(.renewals)
-            state.open(.renewals(.detail(approvalId: Self.approvalId)))
-        case .offline:
-            state.apply(event: .connectivityChanged(false))
-        case .onboarding, .tabs, .updateRequired, .loansMany:
+        case .onboarding, .tabs, .updateRequired, .loansMany, .offline:
             break
         }
     }
@@ -435,7 +461,8 @@ enum AppLaunch {
 /// first run, offline and ready (S-15).
 ///
 /// Concurrency: the `.task` starts `observe()` and owns it for the scene's lifetime; the scene is
-/// main-actor isolated and starts no detached task.
+/// main-actor isolated and starts no detached task. `scenePhase` re-reads the SDK state once on
+/// `.active` and releases the transient values on `.background`; neither starts an observer.
 ///
 /// Accessibility: `UpdateRequiredScreen` exposes one action, "Update"; `.startFailed` and
 /// `.coreIncompatible` are explanations with no action.
@@ -451,6 +478,7 @@ enum AppLaunch {
 public struct RootScene: View {
     @State private var state: AppState
     @State private var dependencies: AppDependencies
+    @SwiftUI.Environment(\\.scenePhase) private var scenePhase
 
     /// Builds the graph from the one fixture seam.
     ///
@@ -500,6 +528,15 @@ public struct RootScene: View {
         content
             .modifier({Project}Theme())
             .task { await state.observe() }
+            .onChange(of: scenePhase) { _, phase in
+                // The one observer above keeps running; a transition only re-reads or releases.
+                switch phase {
+                case .active: Task { await state.refresh() }
+                case .background: state.releaseTransientValues()
+                case .inactive: break
+                @unknown default: break
+                }
+            }
     }
 
     /// The one branch the gate selects.

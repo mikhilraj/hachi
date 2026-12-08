@@ -140,6 +140,10 @@ output_example = """
 // ## Provides
 // - `AppDependencies`: the app graph
 //
+// ## Related Files
+// - `folder-structures/composition_root/app_shell.toml`: the folder rule that places this file
+// - `comment-structures/composition_root/`: the comment schema of its declarations
+//
 // ## Architecture Layer: Composition root
 // ## Bounded Context: application
 // ## Swift Package: {Project}AppShell
@@ -156,6 +160,7 @@ output_example = """
 //
 import {Project}CoreCommon
 import {Project}CorePreferences
+import {Project}CoreSurface
 import {Project}Sdk
 
 struct AppDependencies {
@@ -195,6 +200,23 @@ architecture = "inline literal tests and the firewall scan run against this file
 [full_example]
 code = '''
 // # App Dependencies
+// Declares `AppDependencies`, `AppEventSource` and `AppSdkState` for {Project}AppShell: the app's
+// one assembled dependency value.
+//
+// ## Provides
+// - `AppDependencies`: the app's one assembled dependency value
+// - `AppEventSource`: the shell's connectivity events: the SDK reports offline through its
+//   pending-approval read
+// - `AppSdkState`: the shell reads the current SDK state and observes transitions on its scene task
+//
+// ## Related Files
+// - `folder-structures/composition_root/app_shell.toml`: the folder rule that places this file
+// - `comment-structures/composition_root/`: the comment schema of its declarations
+//
+// ## Architecture Layer: Composition root
+// ## Bounded Context: application
+// ## Swift Package: {Project}AppShell
+// ## Team: AI Developer
 //
 // Created_on: 31st-Oct-2026
 // Created_by: Rusty
@@ -208,6 +230,7 @@ code = '''
 import Foundation
 import {Project}CoreCommon
 import {Project}CorePreferences
+import {Project}CoreSurface
 import {Project}CoreUI
 import {Project}FeatureFines
 import {Project}FeatureLoans
@@ -237,6 +260,8 @@ import {Project}Sdk
 /// Related_tickets: N/A
 public struct AppDependencies: Sendable {
     let renewalDetail: RenewalDetailSource
+    let renewalList: RenewalsListSource
+    let renewalHistory: RenewalHistorySource
     let loanDesk: LoanDeskSource
 
     /// The app-owned approvals surface for renewal and fine decisions.
@@ -254,11 +279,18 @@ public struct AppDependencies: Sendable {
     /// The SDK state stream the shell gate reads.
     public let sdkState: AppSdkState
 
-    /// The one money formatter; every screen formats through it.
+    /// The SDK's connectivity events; `AppState.observe()` forwards each to `apply(event:)`.
+    let events: AppEventSource
+
+    /// The one money formatter, built from the market's formatting locale with Latin digits;
+    /// every feature's mapper formats through it, the renewals mapper included.
     public let moneyFormatter: MoneyFormatter
 
     /// The one relative-time formatter.
     public let timeFormatter: RelativeTimeFormatter
+
+    /// The payment destination the product approves for a checkout hand-off.
+    public let checkout: CheckoutPolicy
 
     /// Builds the live graph. The only reader of the {Project}Sdk object.
     ///
@@ -281,14 +313,18 @@ public struct AppDependencies: Sendable {
         let circulation = LiveApprovalsSurface(approvals: sdk.approvals)
         return AppDependencies(
             renewalDetail: RenewalDetailSource(circulation: circulation),
+            renewalList: RenewalsListSource(circulation: circulation),
+            renewalHistory: RenewalHistorySource(loans: sdk.loans),
             loanDesk: .live(sdk.loans),
             circulation: circulation,
             account: members,
             preferences: UserDefaultsPreferencesRepository(defaults: .standard),
             logger: logger,
             sdkState: .live(sdk.state),
-            moneyFormatter: MoneyFormatter(locale: Locale.autoupdatingCurrent),
-            timeFormatter: RelativeTimeFormatter(locale: Locale.autoupdatingCurrent)
+            events: .live(circulation),
+            moneyFormatter: MoneyFormatter(marketLocale: BuildInfo.formattingLocale),
+            timeFormatter: RelativeTimeFormatter(locale: Locale.autoupdatingCurrent),
+            checkout: BuildInfo.checkoutPolicy
         )
     }
 
@@ -306,14 +342,18 @@ public struct AppDependencies: Sendable {
     static func fixture(_ fixture: AppLaunchFixture) -> AppDependencies {
         return AppDependencies(
             renewalDetail: fixture.detail,
+            renewalList: fixture.renewalList,
+            renewalHistory: RenewalHistorySource { _ in nil },
             loanDesk: .rows(fixture.loanIds),
             circulation: UITestApprovalsSurface(),
             account: UITestMembers(),
             preferences: fixture.preferences(),
             logger: NoopLogger(),
             sdkState: UITestSdkState.stream(for: fixture),
-            moneyFormatter: MoneyFormatter(locale: Locale.autoupdatingCurrent),
-            timeFormatter: RelativeTimeFormatter(locale: Locale.autoupdatingCurrent)
+            events: fixture.events,
+            moneyFormatter: MoneyFormatter(marketLocale: BuildInfo.formattingLocale),
+            timeFormatter: RelativeTimeFormatter(locale: Locale.autoupdatingCurrent),
+            checkout: BuildInfo.checkoutPolicy
         )
     }
     #endif
@@ -334,7 +374,13 @@ public struct AppDependencies: Sendable {
             messages: .live,
             preferences: preferences,
             logger: logger,
-            detail: renewalDetail
+            detail: renewalDetail,
+            list: renewalList,
+            money: moneyFormatter,
+            time: timeFormatter,
+            checkout: checkout,
+            credential: .live,
+            history: renewalHistory
         )
     }
 
@@ -418,6 +464,62 @@ public struct AppDependencies: Sendable {
     }
 }
 
+/// The shell's connectivity events: the SDK reports offline through its pending-approval read.
+///
+/// Purpose: the live source the offline gate needs. The SDK publishes no separate connectivity
+/// stream, so the shell reads the one it has: a pending-approval value that failed with
+/// `OFFLINE` is `.connectivityChanged(false)`, a loaded value is `.connectivityChanged(true)`.
+/// A launch fixture scripts the events instead (S-9).
+///
+/// Created_on: 8th-Dec-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: iOS Platform Lead
+/// Related_tickets: N/A
+enum AppEventSource: Sendable {
+    /// The live events, derived from the approvals surface the shell already holds.
+    case live(ApprovalsSurface)
+
+    /// Scripted events for a `-uiTestFixture` launch or a test.
+    case fixed([AppEvent])
+
+    /// Forwards every event to `apply` until the observing task is cancelled.
+    ///
+    /// Parameters:
+    /// - `apply`: the shell state's event entry point.
+    ///
+    /// Created_on: 8th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    @MainActor
+    func observe(_ apply: @MainActor (AppEvent) -> Void) async {
+        switch self {
+        case .fixed(let events):
+            for event in events { apply(event) }
+        case .live(let surface):
+            for await approvals in surface.pendingApprovals() {
+                guard !Task.isCancelled else { return }
+                switch approvals {
+                case .loaded:
+                    apply(.connectivityChanged(true))
+                case .failed(let error) where error.code == ErrorCodes.offline:
+                    apply(.connectivityChanged(false))
+                case .loading, .failed:
+                    break
+                }
+            }
+        }
+    }
+}
+
 /// The shell reads the current SDK state and observes transitions on its scene task.
 ///
 /// Created_on: 31st-Oct-2026
@@ -473,6 +575,19 @@ test = "a test passes AppDependencies.test(circulation: fake) and asserts the ca
 [test_example]
 code = '''
 // # App Dependencies
+// The App Dependencies file of {Project}AppShellTests.
+//
+// ## Provides
+// - `App Dependencies`: the file declared in this file
+//
+// ## Related Files
+// - `folder-structures/composition_root/app_shell.toml`: the folder rule that places this file
+// - `comment-structures/composition_root/`: the comment schema of its declarations
+//
+// ## Architecture Layer: Testing
+// ## Bounded Context: application
+// ## Swift Package: {Project}AppShellTests
+// ## Team: AI Developer
 //
 // Created_on: 31st-Oct-2026
 // Created_by: Rusty
@@ -487,6 +602,7 @@ import Foundation
 import Testing
 import {Project}CoreCommon
 import {Project}CorePreferences
+import {Project}CoreSurface
 import {Project}CoreTesting
 import {Project}CoreUI
 import {Project}Sdk
@@ -502,18 +618,23 @@ extension AppDependencies {
         account: Members = FakeMembers(),
         preferences: PreferencesRepository = FakePreferencesRepository(),
         logger: Logger = RecordingLogger(),
-        sdkState: AppSdkState = .fixed(.ready)
+        sdkState: AppSdkState = .fixed(.ready),
+        events: AppEventSource = .fixed([])
     ) -> AppDependencies {
         AppDependencies(
             renewalDetail: RenewalDetailSource(circulation: circulation),
+            renewalList: RenewalsListSource(circulation: circulation),
+            renewalHistory: RenewalHistorySource { _ in nil },
             loanDesk: .rows([]),
             circulation: circulation,
             account: account,
             preferences: preferences,
             logger: logger,
             sdkState: sdkState,
-            moneyFormatter: MoneyFormatter(locale: Locale.autoupdatingCurrent),
-            timeFormatter: RelativeTimeFormatter(locale: Locale.autoupdatingCurrent)
+            events: events,
+            moneyFormatter: MoneyFormatter(marketLocale: "en-GB"),
+            timeFormatter: RelativeTimeFormatter(locale: Locale(identifier: "en_GB")),
+            checkout: CheckoutPolicy(paymentScheme: "none://", paymentPackage: "")
         )
     }
 }

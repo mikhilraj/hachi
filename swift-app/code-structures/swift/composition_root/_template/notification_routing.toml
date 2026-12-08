@@ -222,8 +222,13 @@ output_example = """
 // Maps a notification tap to a typed route, reading ids only through the SDK's keys.
 //
 // ## Provides
-// - `NotificationRouting`: the tap router
+// - `NotificationRouting`: the tap router, over the SDK's own router for its payloads
 // - `NotificationRouting.fallback`: the loans list, the only destination an unreadable tap reaches
+// - `RoutedNotification`: a route with the request id a repeat delivery is recognised by
+//
+// ## Related Files
+// - `folder-structures/composition_root/app_shell.toml`: the folder rule that places this file
+// - `comment-structures/composition_root/`: the comment schema of its declarations
 //
 // ## Architecture Layer: Composition root
 // ## Bounded Context: application
@@ -243,24 +248,47 @@ import Foundation
 import UserNotifications
 import {Project}Sdk
 
+/// One tapped notification: the route it opens and the request id that identifies the delivery.
+///
+/// Created_on: 8th-Dec-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: iOS Platform Lead
+/// Related_tickets: N/A
+struct RoutedNotification: Sendable, Equatable {
+    /// The notification request's identifier; a repeat delivery carries the same one.
+    let requestId: String
+
+    /// The route the tap opens.
+    let route: AppRoute
+}
+
 /// Turns a notification tap into one typed route.
 ///
-/// Purpose: The app's one notification boundary. A notification posted by the SDK carries a loan,
-/// a renewal or a notice identifier under a `NotificationIdentifiers` key; this value reads that
-/// identifier, checks its shape and returns the matching route. Everything else in the payload is
-/// untrusted and ignored: no title, no body, no attachment and no URL is read, because a
-/// notification's text is data, never an instruction.
+/// Purpose: The app's one notification boundary. A dismissal never navigates. The app's own
+/// approval payload carries a renewal identifier under `NotificationIdentifiers.approvalIdKey`;
+/// every other payload the SDK posts (a loan, a fine, a receipt) is read by the SDK's
+/// `NotificationRouter`, which checks the surface key and builds the typed kernel identifier.
+/// Everything else in the payload is untrusted and ignored: no title, no body, no attachment and
+/// no URL is read, because a notification's text is data, never an instruction.
 ///
 /// Accepted Payloads:
-/// - the loan reminder: reads the loan key, produces `AppRoute.loans(.detail(LoanId))`
-/// - the renewal reminder: reads the renewal key, produces `AppRoute.renewals(.detail(ApprovalId))`
-/// - missing or ambiguous identifier keys, or a different action: produces `fallback`
+/// - the renewal reminder: the approval key alone, produces
+///   `AppRoute.renewals(.detail(ApprovalId))`
+/// - an SDK loan payload such as `LN-1042`: produces `AppRoute.loans(.detail(LoanId))`
+/// - an SDK fine payload such as `fine-9001`: produces `AppRoute.fines(.detail(FineId))`
+/// - an SDK receipt payload: produces `AppRoute.receipts(.detail(ReceiptId))`
+/// - a dismissal: produces nothing
+/// - missing, ambiguous or unknown keys, or a custom action: produces `fallback`
 ///
-/// Trust Boundary: the payload is untrusted input from the system. The router reads the SDK's loan
-/// and approval identifier keys and validates the sole identifier as a uuid before constructing a
-/// kernel id. The destination re-reads its object from the SDK surface.
+/// Trust Boundary: the payload is untrusted input from the system. Every identifier is built by
+/// its kernel type's validating initialiser, never from a raw string, and the destination re-reads
+/// its object from the SDK surface.
 ///
-/// Created_on: 31st-Oct-2026
+/// Created_on: 8th-Dec-2026
 /// Created_by: Rusty
 /// Updated_on: N/A
 /// Updated_by: N/A
@@ -272,14 +300,42 @@ nonisolated struct NotificationRouting: Sendable {
     /// The one destination an unreadable tap reaches.
     static let fallback: AppRoute = .loans(.list)
 
-    /// Maps one response to one route.
+    /// The SDK's router for the payloads the SDK posts.
+    private let router = NotificationRouter()
+
+    /// Maps one response to one routed notification.
     ///
     /// Parameters:
-    /// - `response`: the system's response; only its action and identifier keys are read.
+    /// - `response`: the system's response; only its action, request id and keys are read.
+    ///
+    /// Returns: the route with its request id, or nil for a dismissal, which never navigates.
+    ///
+    /// Created_on: 8th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    func route(for response: UNNotificationResponse) -> RoutedNotification? {
+        guard response.actionIdentifier != UNNotificationDismissActionIdentifier else { return nil }
+        let request = response.notification.request
+        return RoutedNotification(
+            requestId: request.identifier,
+            route: route(action: response.actionIdentifier, userInfo: request.content.userInfo)
+        )
+    }
+
+    /// Maps one tap's action and payload to one route.
+    ///
+    /// Parameters:
+    /// - `action`: the response's action identifier.
+    /// - `userInfo`: the notification payload.
     ///
     /// Returns: the typed route, or `fallback` for every unreadable payload.
     ///
-    /// Created_on: 31st-Oct-2026
+    /// Created_on: 8th-Dec-2026
     /// Created_by: Rusty
     /// Updated_on: N/A
     /// Updated_by: N/A
@@ -287,42 +343,28 @@ nonisolated struct NotificationRouting: Sendable {
     /// Review_date: N/A
     /// Domain_expert: iOS Platform Lead
     /// Related_tickets: N/A
-    func route(for response: UNNotificationResponse) -> AppRoute {
-        guard response.actionIdentifier == UNNotificationDefaultActionIdentifier else {
-            return Self.fallback
-        }
-        let info = response.notification.request.content.userInfo
-        let loan = info[NotificationIdentifiers.loanIdKey]
-        let approval = info[NotificationIdentifiers.approvalIdKey]
-        if approval == nil, let id = loan as? String, Self.isUUID(id),
-           let loanId = LoanId(rawValue: id) {
-            return .loans(.detail(loanId: loanId))
-        }
-        if loan == nil, let id = approval as? String, Self.isUUID(id),
-           let approvalId = ApprovalId(rawValue: id) {
+    func route(action: String, userInfo: [AnyHashable: Any]) -> AppRoute {
+        guard action == UNNotificationDefaultActionIdentifier else { return Self.fallback }
+        if let approval = userInfo[NotificationIdentifiers.approvalIdKey] {
+            guard userInfo[NotificationIdentifiers.loanIdKey] == nil,
+                  let raw = approval as? String,
+                  let approvalId = ApprovalId(rawValue: raw)
+            else { return Self.fallback }
             return .renewals(.detail(approvalId: approvalId))
         }
-        return Self.fallback
-    }
-
-    /// Accepts a hyphenated uuid and nothing else.
-    ///
-    /// Parameters:
-    /// - `value`: the raw string from the payload.
-    ///
-    /// Returns: `true` when `UUID(uuidString:)` accepts it.
-    ///
-    /// Created_on: 31st-Oct-2026
-    /// Created_by: Rusty
-    /// Updated_on: N/A
-    /// Updated_by: N/A
-    /// Reviewed_by: Tech Lead
-    /// Review_date: N/A
-    /// Domain_expert: iOS Platform Lead
-    /// Related_tickets: N/A
-    static func isUUID(_ value: String) -> Bool {
-        UUID(uuidString: value) != nil
+        guard let destination = try? router.destination(from: userInfo) else {
+            return Self.fallback
+        }
+        switch destination {
+        case .loan(let loanId):
+            return .loans(.detail(loanId: loanId))
+        case .fine(let fineId):
+            return .fines(.detail(fineId: fineId))
+        case .receipt(let receiptId):
+            return .receipts(.detail(receiptId: receiptId))
+        case .hold, .desk, .diagnostics:
+            return Self.fallback
+        }
     }
 }
-
 """

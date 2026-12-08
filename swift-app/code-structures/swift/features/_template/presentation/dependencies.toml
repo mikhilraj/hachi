@@ -231,6 +231,11 @@ output_example = """
 // ## Provides
 // - `RenewalsDependencies`: the feature's only view of the SDK
 //
+// ## Related Files
+// - `folder-structures/presentation/dependencies.toml`: the folder rule that places this file
+// - `comment-structures/features/_template/presentation/dependencies/`: the comment schema of its
+//   declarations
+//
 // ## Architecture Layer: Presentation (feature)
 // ## Bounded Context: renewals
 // ## Swift Package: {Project}FeatureRenewals
@@ -242,11 +247,12 @@ output_example = """
 // Updated_by: N/A
 // Reviewed_by: Tech Lead
 // Review_date: N/A
-// Domain_expert: iOS Platform Lead
+// Domain_expert: Security Lead
 // Related_tickets: N/A
 //
 import {Project}CoreCommon
 import {Project}CorePreferences
+import {Project}CoreSurface
 import {Project}CoreUI
 import {Project}Sdk
 
@@ -258,7 +264,7 @@ import {Project}Sdk
 /// Updated_by: N/A
 /// Reviewed_by: Tech Lead
 /// Review_date: N/A
-/// Domain_expert: iOS Platform Lead
+/// Domain_expert: Security Lead
 /// Related_tickets: N/A
 public struct RenewalDetailSource: Sendable {
     public typealias Review = (kind: ApprovalKind, amount: Money?, requestedAt: Timestamp)
@@ -298,30 +304,184 @@ public struct RenewalDetailSource: Sendable {
     }
 }
 
-/// The renewals feature's dependencies.
+/// One value of the renewals list's stream: still loading, the rows, or the SDK's failure.
 ///
-/// Purpose: the feature's only view of the SDK. The shell builds one value and the destination
-/// builder passes it into the Route; every screen's view model receives the same value in its
-/// initialiser. No field is optional, no field is a concrete SDK object, and no field is read
-/// from a global.
-///
-/// Fields:
-/// - `circulation`: the renewal list and decision calls, used by the list and detail models
-/// - `messages`: the app's error table, used by both models
-/// - `preferences`: the last-tab port, used by the shell after a deep link
-/// - `logger`: the port both models write through
-///
-/// Created_on: 31st-Oct-2026
+/// Created_on: 8th-Dec-2026
 /// Created_by: Rusty
 /// Updated_on: N/A
 /// Updated_by: N/A
 /// Reviewed_by: Tech Lead
 /// Review_date: N/A
-/// Domain_expert: iOS Platform Lead
+/// Domain_expert: Security Lead
+/// Related_tickets: N/A
+public enum RenewalsListUpdate: Sendable {
+    /// The SDK has not answered yet.
+    case loading
+
+    /// The pending approvals as typed ids with their review projection.
+    case loaded([(id: ApprovalId, review: RenewalDetailSource.Review)])
+
+    /// The SDK's read failed.
+    case failed(SdkError)
+}
+
+/// The renewals list's read: the pending approvals as the same projection the detail reads.
+///
+/// Purpose: lets the list render from the app-owned projection rather than the SDK model, so a
+/// DEBUG launch fixture can script the rows without constructing SDK values, exactly as
+/// `RenewalDetailSource` does for the detail. The live source maps the approvals surface.
+///
+/// Created_on: 8th-Dec-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: Security Lead
+/// Related_tickets: N/A
+public struct RenewalsListSource: Sendable {
+    let updates: @Sendable () -> AsyncStream<RenewalsListUpdate>
+
+    /// Builds the source over a stream factory; every call returns a new subscription.
+    ///
+    /// Parameters:
+    /// - `updates`: returns a new stream of list updates.
+    ///
+    /// Created_on: 8th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Security Lead
+    /// Related_tickets: N/A
+    public init(updates: @escaping @Sendable () -> AsyncStream<RenewalsListUpdate>) {
+        self.updates = updates
+    }
+
+    /// Builds the live source over the app-owned approvals surface.
+    ///
+    /// Parameters:
+    /// - `circulation`: the surface whose pending approvals the list renders.
+    ///
+    /// Created_on: 8th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Security Lead
+    /// Related_tickets: N/A
+    public init(circulation: ApprovalsSurface) {
+        updates = {
+            let approvals = circulation.pendingApprovals()
+            return AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
+                let observer = Task {
+                    for await value in approvals {
+                        switch value {
+                        case .loading:
+                            continuation.yield(.loading)
+                        case .loaded(let pending):
+                            continuation.yield(.loaded(pending.map {
+                                (id: $0.approvalId, review: ($0.kind, $0.amount, $0.requestedAt))
+                            }))
+                        case .failed(let error):
+                            continuation.yield(.failed(error))
+                        }
+                    }
+                    continuation.finish()
+                }
+                continuation.onTermination = { _ in observer.cancel() }
+            }
+        }
+    }
+}
+
+/// Reads how many times a loan was renewed, for the renewal history screen.
+///
+/// Purpose: the history destination's one read. The live source reads the SDK's loan desk and
+/// returns the loan's `renewedCount`; nil means the desk does not list the loan, so the screen
+/// says the history is unavailable rather than inventing a zero.
+///
+/// Created_on: 8th-Dec-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: Security Lead
+/// Related_tickets: N/A
+public struct RenewalHistorySource: Sendable {
+    let renewals: @Sendable (LoanId) async throws -> Int?
+
+    /// Builds the source over a read closure.
+    ///
+    /// Parameters:
+    /// - `renewals`: returns the loan's renewal count, or nil when the loan is not listed.
+    ///
+    /// Created_on: 8th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Security Lead
+    /// Related_tickets: N/A
+    public init(renewals: @escaping @Sendable (LoanId) async throws -> Int?) {
+        self.renewals = renewals
+    }
+
+    /// Builds the live source over the SDK's loans surface.
+    ///
+    /// Parameters:
+    /// - `loans`: the SDK surface whose desk lists the member's loans.
+    ///
+    /// Created_on: 8th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Security Lead
+    /// Related_tickets: N/A
+    public init(loans: any Loans) {
+        renewals = { loanId in
+            guard case .loaded(let summaries) = loans.desk.value else { return nil }
+            return summaries.first { $0.loanId == loanId }?.renewedCount
+        }
+    }
+}
+
+/// The renewals feature's dependencies.
+///
+/// Purpose: the feature's only view of the SDK. The shell builds one value and the destination
+/// builder passes it into the Route; every screen's view model receives the same value in its
+/// initialiser. No field is a concrete SDK object, and no field is read from a global.
+///
+/// Fields:
+/// - `circulation`: the renewal list and decision calls, used by the list and detail models
+/// - `messages`: the app's error table, used by both models
+/// - `preferences`: the preference port; the detail reads the user's device-credential choice
+/// - `logger`: the port both models write through
+/// - `mapper`: the display mapper over the shell's market money formatter and its date formatter
+/// - `checkout`: the payment destination the product approves for a checkout hand-off
+/// - `credential`: the device-credential check a priced or opted-in sign-off asks for (D18)
+/// - `history`: the loan renewal count the history screen shows
+///
+/// Created_on: 8th-Dec-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: Security Lead
 /// Related_tickets: N/A
 public struct RenewalsDependencies: Sendable {
     /// Reads review details and submits a decision.
     let detail: RenewalDetailSource
+
+    /// Reads the pending approvals the list renders.
+    let list: RenewalsListSource
 
     /// The SDK surface the feature calls.
     public let circulation: ApprovalsSurface
@@ -335,6 +495,18 @@ public struct RenewalsDependencies: Sendable {
     /// The app's logging port.
     public let logger: Logger
 
+    /// The display mapper, built from the shell's shared formatters.
+    let mapper: RenewalsUiMapper
+
+    /// The payment destination the product approves.
+    public let checkout: CheckoutPolicy
+
+    /// The device-credential check of a priced or opted-in sign-off.
+    public let credential: DeviceCredentialGate
+
+    /// The loan renewal count the history screen reads.
+    public let history: RenewalHistorySource
+
     /// Builds the live value from the shell's graph.
     ///
     /// Parameters:
@@ -342,27 +514,45 @@ public struct RenewalsDependencies: Sendable {
     /// - `messages`: the app's error table.
     /// - `preferences`: the preference port.
     /// - `logger`: the logging port.
+    /// - `detail`: the review read and decision; the circulation's own by default.
+    /// - `list`: the pending-approval read; the circulation's own by default.
+    /// - `money`: the shell's market money formatter.
+    /// - `time`: the shell's relative-time formatter.
+    /// - `checkout`: the payment destination the product approves.
+    /// - `credential`: the device-credential check.
+    /// - `history`: the loan renewal count source.
     ///
-    /// Created_on: 31st-Oct-2026
+    /// Created_on: 8th-Dec-2026
     /// Created_by: Rusty
     /// Updated_on: N/A
     /// Updated_by: N/A
     /// Reviewed_by: Tech Lead
     /// Review_date: N/A
-    /// Domain_expert: iOS Platform Lead
+    /// Domain_expert: Security Lead
     /// Related_tickets: N/A
     public init(
         circulation: ApprovalsSurface,
         messages: ErrorMessageMapper,
         preferences: PreferencesRepository,
         logger: Logger,
-        detail: RenewalDetailSource? = nil
+        detail: RenewalDetailSource? = nil,
+        list: RenewalsListSource? = nil,
+        money: MoneyFormatter = .live,
+        time: RelativeTimeFormatter = .live,
+        checkout: CheckoutPolicy = CheckoutPolicy(paymentScheme: "", paymentPackage: ""),
+        credential: DeviceCredentialGate = .live,
+        history: RenewalHistorySource = RenewalHistorySource { _ in nil }
     ) {
         self.detail = detail ?? RenewalDetailSource(circulation: circulation)
+        self.list = list ?? RenewalsListSource(circulation: circulation)
         self.circulation = circulation
         self.messages = messages
         self.preferences = preferences
         self.logger = logger
+        self.mapper = RenewalsUiMapper(money: money, dates: time)
+        self.checkout = checkout
+        self.credential = credential
+        self.history = history
     }
 
     /// Returns a copy with a different logger, for a test that records log lines.
@@ -372,13 +562,13 @@ public struct RenewalsDependencies: Sendable {
     ///
     /// Returns: a value sharing every other field.
     ///
-    /// Created_on: 31st-Oct-2026
+    /// Created_on: 8th-Dec-2026
     /// Created_by: Rusty
     /// Updated_on: N/A
     /// Updated_by: N/A
     /// Reviewed_by: Tech Lead
     /// Review_date: N/A
-    /// Domain_expert: iOS Platform Lead
+    /// Domain_expert: Security Lead
     /// Related_tickets: N/A
     public func withLogger(_ logger: Logger) -> RenewalsDependencies {
         RenewalsDependencies(
@@ -386,7 +576,13 @@ public struct RenewalsDependencies: Sendable {
             messages: messages,
             preferences: preferences,
             logger: logger,
-            detail: detail
+            detail: detail,
+            list: list,
+            money: mapper.money,
+            time: mapper.dates,
+            checkout: checkout,
+            credential: credential,
+            history: history
         )
     }
 
@@ -397,21 +593,51 @@ public struct RenewalsDependencies: Sendable {
     ///
     /// Returns: a new model; the Route owns its lifetime.
     ///
-    /// Created_on: 31st-Oct-2026
+    /// Created_on: 8th-Dec-2026
     /// Created_by: Rusty
     /// Updated_on: N/A
     /// Updated_by: N/A
     /// Reviewed_by: Tech Lead
     /// Review_date: N/A
-    /// Domain_expert: iOS Platform Lead
+    /// Domain_expert: Security Lead
     /// Related_tickets: N/A
     @MainActor
     func makeListViewModel(callbacks: RenewalsCallbacks) -> RenewalsListViewModel {
         RenewalsListViewModel(
-            circulation: circulation,
+            list: list,
+            mapper: mapper,
             messages: renewalsMessages,
             logger: logger,
             callbacks: callbacks
+        )
+    }
+
+    /// Builds the renewal detail's view model over these dependencies.
+    ///
+    /// Parameters:
+    /// - `callbacks`: the closures the detail calls when the SDK asks for a new sign-in.
+    ///
+    /// Returns: a new model; the Route owns its lifetime.
+    ///
+    /// Created_on: 8th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: Security Lead
+    /// Related_tickets: N/A
+    @MainActor
+    func makeDetailViewModel(callbacks: RenewalsCallbacks) -> RenewalDetailViewModel {
+        let preferences = preferences
+        return RenewalDetailViewModel(
+            detail: detail,
+            mapper: mapper,
+            messages: renewalsMessages,
+            logger: logger,
+            credential: credential,
+            userRequiresCredential: { preferences.deviceCredentialEnabled },
+            onSignInRequired: callbacks.onSignInRequired
         )
     }
 
@@ -420,14 +646,27 @@ public struct RenewalsDependencies: Sendable {
         RenewalsErrorMessages(shared: messages)
     }
 }
-
 """
 
 receipts_output_example = """
 // Sources/{Project}FeatureReceipts/Dependencies/ReceiptsDependencies.swift
 // # ReceiptsDependencies.swift
+// Declares `ReceiptsDependencies` for {Project}FeatureReceipts: the receipts feature's narrow
+// graph: the approval surface supplies the receipt read.
 //
+// ## Provides
+// - `ReceiptsDependencies`: the receipts feature's narrow graph: the approval surface supplies the
+//   receipt read
+//
+// ## Related Files
+// - `folder-structures/presentation/dependencies.toml`: the folder rule that places this file
+// - `comment-structures/features/_template/presentation/dependencies/`: the comment schema of its
+//   declarations
+//
+// ## Architecture Layer: Presentation (feature)
+// ## Bounded Context: receipts
 // ## Swift Package: {Project}FeatureReceipts
+// ## Team: AI Developer
 //
 // Created_on: 31st-Oct-2026
 // Created_by: Rusty
@@ -435,10 +674,11 @@ receipts_output_example = """
 // Updated_by: N/A
 // Reviewed_by: Tech Lead
 // Review_date: N/A
-// Domain_expert: iOS Platform Lead
+// Domain_expert: Product Owner
 // Related_tickets: N/A
 //
 import {Project}CoreCommon
+import {Project}CoreSurface
 
 /// The receipts feature's narrow graph: the approval surface supplies the receipt read.
 ///
@@ -448,7 +688,7 @@ import {Project}CoreCommon
 /// Updated_by: N/A
 /// Reviewed_by: Tech Lead
 /// Review_date: N/A
-/// Domain_expert: iOS Platform Lead
+/// Domain_expert: Product Owner
 /// Related_tickets: N/A
 public struct ReceiptsDependencies: Sendable {
     public let circulation: ApprovalsSurface
@@ -463,8 +703,22 @@ public struct ReceiptsDependencies: Sendable {
 preferences_output_example = """
 // Sources/{Project}FeaturePreferences/Dependencies/PreferencesDependencies.swift
 // # PreferencesDependencies.swift
+// Declares `PreferencesDependencies` for {Project}FeaturePreferences: the preferences feature's
+// narrow graph: the members surface and the app's own port.
 //
+// ## Provides
+// - `PreferencesDependencies`: the preferences feature's narrow graph: the members surface and the
+//   app's own port
+//
+// ## Related Files
+// - `folder-structures/presentation/dependencies.toml`: the folder rule that places this file
+// - `comment-structures/features/_template/presentation/dependencies/`: the comment schema of its
+//   declarations
+//
+// ## Architecture Layer: Presentation (feature)
+// ## Bounded Context: app preferences
 // ## Swift Package: {Project}FeaturePreferences
+// ## Team: AI Developer
 //
 // Created_on: 31st-Oct-2026
 // Created_by: Rusty
@@ -472,7 +726,7 @@ preferences_output_example = """
 // Updated_by: N/A
 // Reviewed_by: Tech Lead
 // Review_date: N/A
-// Domain_expert: iOS Platform Lead
+// Domain_expert: Product Owner
 // Related_tickets: N/A
 //
 import {Project}CorePreferences
@@ -486,7 +740,7 @@ import {Project}Sdk
 /// Updated_by: N/A
 /// Reviewed_by: Tech Lead
 /// Review_date: N/A
-/// Domain_expert: iOS Platform Lead
+/// Domain_expert: Product Owner
 /// Related_tickets: N/A
 public struct PreferencesDependencies: Sendable {
     public let members: Members

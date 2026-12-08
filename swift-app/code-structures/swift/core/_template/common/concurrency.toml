@@ -51,11 +51,13 @@ public enum TaskCancellation {
 public func withTimeout<T: Sendable>(_ duration: Duration,
     operation: @escaping @Sendable () async throws -> T
 ) async throws -> T {
-    try await withThrowingTaskGroup(of: T.self) { group in
+    try Task.checkCancellation()
+    return try await withThrowingTaskGroup(of: T.self) { group in
         group.addTask { try await operation() }
         group.addTask { try await Task.sleep(for: duration); throw TimeoutError.timedOut }
         defer { group.cancelAll() }
         guard let value = try await group.next() else { throw TimeoutError.timedOut }
+        try Task.checkCancellation()
         return value
     }
 }
@@ -70,7 +72,7 @@ sendable = ["Sendable"]
 [properties]
 visibility = "public"
 policy = "every stream names its buffering policy"
-timeout = "throws and cancels its child"
+timeout = "throws and cancels its child; a cancelled caller gets CancellationError, never the operation's value"
 
 [methods]
 constructor = "none"
@@ -79,7 +81,7 @@ constructor = "none"
 name = "withTimeout"
 signature = "func withTimeout<T>(_ duration: Duration, operation: @Sendable () async throws -> T) async throws -> T"
 returns = "T"
-notes = "typed timeout, cancelled child"
+notes = "typed timeout, cancelled child; checks the caller's cancellation before the race and before returning the winner"
 
 [concurrency]
 isolation = "nonisolated; the helpers are used from any actor"
@@ -123,6 +125,10 @@ output_example = """
 // - `TaskCancellation`: the check helper
 // - `withTimeout`: the typed timeout
 //
+// ## Related Files
+// - `folder-structures/common/concurrency.toml`: the folder rule that places this file
+// - `comment-structures/core/_template/common/concurrency/`: the comment schema of its declarations
+//
 // ## Architecture Layer: Common (technical)
 // ## Bounded Context: concurrency
 // ## Swift Package: {Project}CoreCommon
@@ -148,11 +154,13 @@ public enum TimeoutError: Error, Equatable { case timedOut }
 public func withTimeout<T: Sendable>(_ duration: Duration,
     operation: @escaping @Sendable () async throws -> T
 ) async throws -> T {
-    try await withThrowingTaskGroup(of: T.self) { group in
+    try Task.checkCancellation()
+    return try await withThrowingTaskGroup(of: T.self) { group in
         group.addTask { try await operation() }
         group.addTask { try await Task.sleep(for: duration); throw TimeoutError.timedOut }
         defer { group.cancelAll() }
         guard let value = try await group.next() else { throw TimeoutError.timedOut }
+        try Task.checkCancellation()
         return value
     }
 }
@@ -167,19 +175,37 @@ rule = "a helper is generic, Sendable and has no global state"
 
 [timeout_rules]
 duration = "the duration is a parameter; a default is a constant in the caller"
-error = "a timeout throws TimeoutError; a cancelled operation rethrows CancellationError"
+error = "a timeout throws TimeoutError; a cancelled operation rethrows CancellationError, and a caller cancelled before the race or before the winner returns gets CancellationError, never the value"
 cleanup = "the group cancels the loser before it returns or throws"
 test = "a fake clock or a short duration drives the test; no sleep in a test"
 
 [stream_rules]
 policy = ".bufferingNewest(1) for state; .bufferingOldest(n) only with a reason"
-finish = "the stream finishes when the producer finishes or is cancelled"
+finish = "the stream finishes when the producer finishes or is cancelled; the single-value StateStreams.make yields its seed and finishes at once, because no producer keeps its continuation"
 continuation = "the continuation is owned by the producer; a consumer never yields"
 test = "a test collects into an array and asserts the order and the count"
 
 [full_example]
 code = '''
 // # Concurrency
+// Declares `TimeoutError`, `withTimeout` and `withCancellationHandler` for {Project}CoreCommon.
+//
+// ## Provides
+// - `TimeoutError`: the enum declared in this file
+// - `withTimeout`: the func declared in this file
+// - `withCancellationHandler`: the func declared in this file
+// - `StateStreams`: the enum declared in this file
+// - `EffectChannel`: one consumer at a time and nothing lost between consumers
+// - `TaskBox`: the class declared in this file
+//
+// ## Related Files
+// - `folder-structures/common/concurrency.toml`: the folder rule that places this file
+// - `comment-structures/core/_template/common/concurrency/`: the comment schema of its declarations
+//
+// ## Architecture Layer: Common (technical)
+// ## Bounded Context: concurrency
+// ## Swift Package: {Project}CoreCommon
+// ## Team: AI Developer
 //
 // Created_on: 31st-Oct-2026
 // Created_by: Rusty
@@ -200,7 +226,9 @@ public func withTimeout<T: Sendable>(
     _ duration: Duration,
     operation: @escaping @Sendable () async throws -> T
 ) async throws -> T {
-    try await withThrowingTaskGroup(of: T.self) { group in
+    // A caller cancelled before the race starts never runs the operation.
+    try Task.checkCancellation()
+    return try await withThrowingTaskGroup(of: T.self) { group in
         group.addTask { try await operation() }
         group.addTask {
             try await Task.sleep(for: duration)
@@ -208,6 +236,8 @@ public func withTimeout<T: Sendable>(
         }
         defer { group.cancelAll() }
         guard let value = try await group.next() else { throw TimeoutError.timedOut }
+        // A winner that ignored cancellation still loses to the caller's cancellation.
+        try Task.checkCancellation()
         return value
     }
 }
@@ -229,8 +259,108 @@ public enum StateStreams {
         bufferingPolicy: AsyncStream<T>.Continuation.BufferingPolicy = .bufferingNewest(1)
     ) -> AsyncStream<T> {
         AsyncStream(bufferingPolicy: bufferingPolicy) { continuation in
+            // No producer keeps this continuation, so the stream ends after its one value.
             continuation.yield(initial)
+            continuation.finish()
         }
+    }
+}
+
+/// One consumer at a time and nothing lost between consumers: a view model's effects and the
+/// shell's notification route travel through it.
+///
+/// Purpose: each `subscribe()` returns a fresh stream that replaces the previous one, so a Route
+/// or an observer that is cancelled and started again is never handed a finished stream. A value
+/// sent while no live stream is listening, or into a stream whose consumer has gone, waits and is
+/// delivered first to the next subscription. `finish()` ends the current stream and drops what
+/// is waiting.
+///
+/// Created_on: 8th-Dec-2026
+/// Created_by: Rusty
+/// Updated_on: N/A
+/// Updated_by: N/A
+/// Reviewed_by: Tech Lead
+/// Review_date: N/A
+/// Domain_expert: iOS Platform Lead
+/// Related_tickets: N/A
+@MainActor
+public final class EffectChannel<Effect: Sendable> {
+    private var subscription: (id: UUID, continuation: AsyncStream<Effect>.Continuation)?
+    private var pending: [Effect] = []
+
+    /// Builds an empty channel.
+    ///
+    /// Created_on: 8th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    public init() {}
+
+    /// Returns a new stream that replaces the current one and first replays what is waiting.
+    ///
+    /// Created_on: 8th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    public func subscribe() -> AsyncStream<Effect> {
+        subscription?.continuation.finish()
+        let (stream, continuation) = AsyncStream.makeStream(of: Effect.self)
+        let id = UUID()
+        subscription = (id, continuation)
+        continuation.onTermination = { [weak self] _ in
+            Task { @MainActor in self?.drop(id) }
+        }
+        let waiting = pending
+        pending = []
+        for effect in waiting { send(effect) }
+        return stream
+    }
+
+    /// Delivers one value to the live stream, or keeps it for the next subscription.
+    ///
+    /// Parameters:
+    /// - `effect`: the value to deliver once.
+    ///
+    /// Created_on: 8th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    public func send(_ effect: Effect) {
+        if let subscription, case .enqueued = subscription.continuation.yield(effect) { return }
+        pending.append(effect)
+    }
+
+    /// Ends the current stream and drops every waiting value.
+    ///
+    /// Created_on: 8th-Dec-2026
+    /// Created_by: Rusty
+    /// Updated_on: N/A
+    /// Updated_by: N/A
+    /// Reviewed_by: Tech Lead
+    /// Review_date: N/A
+    /// Domain_expert: iOS Platform Lead
+    /// Related_tickets: N/A
+    public func finish() {
+        subscription?.continuation.finish()
+        subscription = nil
+        pending = []
+    }
+
+    /// Forgets a subscription whose consumer has gone, unless a newer one replaced it.
+    private func drop(_ id: UUID) {
+        if subscription?.id == id { subscription = nil }
     }
 }
 
@@ -254,6 +384,7 @@ cases = [
   "a fast operation returns before the timeout",
   "a slow operation throws TimeoutError",
   "a cancelled operation throws CancellationError",
+  "an already-cancelled caller throws CancellationError and never receives the operation's value",
   "the cancellation handler runs once",
-  "a state stream yields the latest value once",
+  "a state stream yields the latest value once and then finishes",
 ]
