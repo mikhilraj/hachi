@@ -140,7 +140,7 @@ description = "Reads one GateSnapshot. Returns its ready graph, propagates the r
 name = "gatedEventStream"
 signature = "func gatedEventStream<T>(_ upstream: @escaping @Sendable (SdkGraph) -> SdkEventStream<T>) -> SdkEventStream<T>"
 returns = "SdkEventStream<T>"
-description = "Each reader waits for readiness and subscribes directly to the graph's event producer. A failed or stopped start finishes the waiting reader."
+description = "Each reader waits for readiness, then forwards the graph's event producer without buffering or conflation. It keeps observing the lifecycle: `.failed` or `.shutDown` cancels the forwarding task and finishes the reader, whether it is still waiting or already forwarding, and `onTermination` cancels both tasks."
 
 [[methods.common]]
 name = "gatedStream"
@@ -323,18 +323,32 @@ struct GateState: Sendable {
         _ upstream: @escaping @Sendable (SdkGraph) -> SdkEventStream<T>
     ) -> SdkEventStream<T> {
         SdkEventStream {
-            for await snapshot in self.snapshots.stream.changes() {
-                switch snapshot.phase {
-                case .ready:
-                    if let graph = snapshot.graph {
-                        return await upstream(graph).subscribe()
+            let phases = await self.snapshots.stream.changes().subscribe()
+            return AsyncStream { continuation in
+                let task = Task {
+                    var forward: Task<Void, Never>?
+                    phases: for await snapshot in phases {
+                        guard !Task.isCancelled else { break }
+                        switch snapshot.phase {
+                        case .idle, .starting: continue
+                        case .ready:
+                            guard let graph = snapshot.graph else { break phases }
+                            guard forward == nil else { continue }
+                            forward = Task {
+                                for await event in upstream(graph) {
+                                    guard !Task.isCancelled else { break }
+                                    continuation.yield(event)
+                                }
+                                continuation.finish()
+                            }
+                        case .failed, .shutDown: break phases
+                        }
                     }
-                case .idle, .starting: continue
-                case .failed, .shutDown: break
+                    forward?.cancel()
+                    continuation.finish()
                 }
-                break
+                continuation.onTermination = { _ in task.cancel() }
             }
-            return AsyncStream { $0.finish() }
         }
     }
 }
@@ -440,7 +454,7 @@ struct FinesGate: Fines, Sendable {
         try await state.readyGraph().fines.surface.outstanding(for: member)
     }
 
-    func settle(fineID: FineId) async throws -> Receipt {
+    func settle(fineID: FineId) async throws -> DeskReceipt {
         try await state.readyGraph().fines.surface.settle(fineID: fineID)
     }
 }
@@ -511,6 +525,24 @@ struct SurfaceGateTests {
         #expect(await reader.next() == .loaded([]))
         source.send(GateSnapshot(phase: terminal, graph: nil))
         #expect(await reader.next() == nil)
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [SdkState.shutDown, .failed(.notInitialised)])
+    func openEventStreamFinishes(on terminal: SdkState) async throws {
+        let gbp = try #require(CurrencyCode(alpha3: "GBP"))
+        let graph = try deskGraph(balance: Money(minorUnits: 0, currency: gbp))
+        let source = SdkStateSource(GateSnapshot(phase: .ready, graph: graph))
+        let (upstream, feed) = AsyncStream<Int>.makeStream()
+        let (released, release) = AsyncStream<Void>.makeStream()
+        feed.onTermination = { _ in release.finish() }
+        feed.yield(7)
+        let gate = GateState(snapshots: source)
+        let events: SdkEventStream<Int> = gate.gatedEventStream { _ in SdkEventStream { upstream } }
+        var reader = events.makeAsyncIterator()
+        #expect(await reader.next() == 7)
+        source.send(GateSnapshot(phase: terminal, graph: nil))
+        #expect(await reader.next() == nil)
+        for await _ in released {}
     }
 
     private struct DeskClock: {swift_module_prefix}Kernel.Clock {

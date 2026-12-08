@@ -7,7 +7,7 @@ category = "value_objects"
 layer = "domain"
 description = '''
 Immutable values without identity, validated once at construction, `Sendable` and `Hashable`:
-`Money`, `Loan`, `Renewal`, `Hold`, `Fine`, `Receipt`, `ScreenTree`, `UiNode`, `ConsentState`,
+`Money`, `Loan`, `RenewalTerm`, `Hold`, `Fine`, `Receipt`, `ScreenTree`, `UiNode`, `ConsentState`,
 `PermissionSnapshot`, `OverlayState`. `shared/core` declares the screen and core records once; a
 module adds only its own. A value object groups values that belong together; a single-value
 wrapper is a one-field struct in `models/types/primitives` instead. Validation happens once, so
@@ -219,7 +219,9 @@ public struct Money: Sendable, Hashable {
 
     /// Returns this amount plus another in the same currency.
     ///
-    /// Returns: `nil` when the currencies differ; the caller reports `unsupportedCurrency`.
+    /// Returns: `nil` when the currencies differ, so the caller reports `unsupportedCurrency`,
+    /// or when the sum would overflow the minor-unit range; an overflow is reported, never
+    /// trapped.
     public func adding(_ other: Money) -> Money? {
         guard currency == other.currency else { return nil }
         let (sum, overflow) = minorUnits.addingReportingOverflow(other.minorUnits)
@@ -373,14 +375,17 @@ package struct Loan: Sendable, Hashable {
 
     /// Returns the fine owed when the copy comes back on `day`.
     ///
-    /// Returns: a zero amount when the copy is on time; never a negative amount.
-    package func fine(on day: CalendarDay) -> Money {
-        let late = max(0, day.days(since: dueOn))
-        return Money(minorUnits: finePerDay.minorUnits * Int64(late), currency: finePerDay.currency)
+    /// Returns: a zero amount when the copy is on time, never a negative amount, and `nil` when
+    /// the fine would overflow the minor-unit range; an overflow is reported, never trapped.
+    package func fine(on day: CalendarDay) -> Money? {
+        let late = Int64(max(0, day.days(since: dueOn)))
+        let (owed, overflow) = finePerDay.minorUnits.multipliedReportingOverflow(by: late)
+        guard !overflow else { return nil }
+        return Money(minorUnits: owed, currency: finePerDay.currency)
     }
 }
 
-// Sources/{swift_module_prefix}LendingDomain/Models/Renewal.swift
+// Sources/{swift_module_prefix}LendingDomain/Models/RenewalTerm.swift
 import {swift_module_prefix}Kernel
 
 /// Why a renewal was refused; one case per invariant.
@@ -394,7 +399,7 @@ package enum RenewalError: Error, Equatable {
 /// Invariants: `to` is after `from`, and `fee` is a non-negative GBP amount.
 ///
 /// Since: 1.0.0
-package struct Renewal: Sendable, Hashable {
+package struct RenewalTerm: Sendable, Hashable {
     /// The loan being extended.
     package let loan: LoanId
 
@@ -448,7 +453,8 @@ package struct Hold: Sendable, Hashable {
 // Sources/{swift_module_prefix}LendingDomain/Models/Receipt.swift
 import {swift_module_prefix}Kernel
 
-/// The desk's proof that a fine or a fee was paid: an GBP amount above zero.
+/// The desk's proof that a fine or a fee was paid: a GBP amount of zero or more, where zero
+/// records a free renewal, as the public `DeskReceipt.isZeroValue` reports.
 ///
 /// Since: 1.0.0
 package struct Receipt: Sendable, Hashable {
@@ -472,14 +478,14 @@ package struct Receipt: Sendable, Hashable {
     /// The operation that issued this receipt.
     package let correlationId: CorrelationId
 
-    /// Creates a receipt with a positive amount.
+    /// Creates a receipt; a negative amount is refused, and zero records a free renewal.
     package init?(
         number: ReceiptNumber, loan: LoanId, amount: Money, paidOn: CalendarDay, desk: DeskId,
         issuedAt: Timestamp, correlationId: CorrelationId
     ) {
         self.issuedAt = issuedAt
         self.correlationId = correlationId
-        guard amount.minorUnits > 0 else { return nil }
+        guard amount.minorUnits >= 0 else { return nil }
         self.number = number
         self.loan = loan
         self.amount = amount
@@ -505,7 +511,7 @@ struct LoanTests {
             dueOn: CalendarDay(2026, 10, 31),
             finePerDay: Money(minorUnits: 500, currency: gbp)
         ))
-        let renewal = try Renewal(
+        let renewal = try RenewalTerm(
             loan: record.id,
             from: record.dueOn,
             to: CalendarDay(2026, 11, 30),
@@ -515,12 +521,49 @@ struct LoanTests {
         #expect(renewal.fee.minorUnits == 2_000)
     }
 
+    /// The fine counts late days in pence and reports an overflow instead of trapping.
+    @Test func fineCountsLateDaysAndReportsOverflow() throws {
+        let gbp = try #require(CurrencyCode(alpha3: "GBP"))
+        let loanId = try LoanId(validating: "LN-1042")
+        let deskId = try DeskId(validating: "desk-3")
+        let dueOn = CalendarDay(2026, 10, 31)
+        let record = try #require(Loan(
+            id: loanId, desk: deskId, dueOn: dueOn,
+            finePerDay: Money(minorUnits: 500, currency: gbp)
+        ))
+        #expect(record.fine(on: CalendarDay(2026, 10, 30))?.minorUnits == 0)
+        #expect(record.fine(on: CalendarDay(2026, 11, 3))?.minorUnits == 1_500)
+        let extreme = try #require(Loan(
+            id: loanId, desk: deskId, dueOn: dueOn,
+            finePerDay: Money(minorUnits: .max, currency: gbp)
+        ))
+        #expect(extreme.fine(on: CalendarDay(2026, 11, 2)) == nil)
+    }
+
+    /// A free renewal issues a zero-value receipt; only a negative amount is refused.
+    @Test func receiptAcceptsZeroAndRefusesNegative() throws {
+        let gbp = try #require(CurrencyCode(alpha3: "GBP"))
+        let loanId = try LoanId(validating: "LN-1042")
+        let deskId = try DeskId(validating: "desk-3")
+        let issuedAt = try Timestamp(unixMillis: 1_793_491_200_000)
+        let correlationId = try CorrelationId(validating: "corr-7f31")
+        func receipt(pence: Int64) -> Receipt? {
+            Receipt(
+                number: ReceiptNumber(rawValue: "RCPT-7781"), loan: loanId,
+                amount: Money(minorUnits: pence, currency: gbp), paidOn: CalendarDay(2026, 11, 2),
+                desk: deskId, issuedAt: issuedAt, correlationId: correlationId
+            )
+        }
+        #expect(receipt(pence: 0)?.amount.minorUnits == 0)
+        #expect(receipt(pence: -1) == nil)
+    }
+
     /// The error path: a same-day renewal names its case.
     @Test func renewalRefusesANotLaterDate() throws {
         let gbp = try #require(CurrencyCode(alpha3: "GBP"))
         let loanId = try LoanId(validating: "LN-1042")
         #expect(throws: RenewalError.notLater) {
-            _ = try Renewal(
+            _ = try RenewalTerm(
                 loan: loanId,
                 from: CalendarDay(2026, 10, 31),
                 to: CalendarDay(2026, 10, 31),
@@ -641,6 +684,10 @@ public struct SdkStateStream<Value: Sendable>: Sendable {
 }
 
 /// Owns the current value and registers each reader atomically with its initial snapshot.
+///
+/// An `Equatable` value is conflated: `send(_:)` drops a value equal to the current one, so
+/// `changes()` yields a value only when it differs from the last one. A non-`Equatable` value
+/// (the gate's lifecycle snapshot) is delivered on every send.
 // reason: NSLock serializes the value and subscriber registry, including initial delivery.
 package final class SdkStateSource<Value: Sendable>: @unchecked Sendable {
     private struct State: Sendable {
@@ -649,13 +696,25 @@ package final class SdkStateSource<Value: Sendable>: @unchecked Sendable {
     }
     private let lock = NSLock()
     private var state: State
+    private let isEqual: @Sendable (Value, Value) -> Bool
 
-    package init(_ value: Value) { state = State(value: value) }
+    /// Starts at `value` and delivers every send; no equality is known for `Value`.
+    package init(_ value: Value) {
+        state = State(value: value)
+        isEqual = { _, _ in false }
+    }
+
+    /// Starts at `value` and skips a send equal to the current value.
+    package init(_ value: Value) where Value: Equatable {
+        state = State(value: value)
+        isEqual = { $0 == $1 }
+    }
 
     package var value: Value { lock.withLock { state.value } }
 
     package func send(_ value: Value) {
         lock.withLock {
+            guard !isEqual(state.value, value) else { return }
             state.value = value
             for reader in state.readers.values { reader.yield(value) }
         }
@@ -675,6 +734,41 @@ package final class SdkStateSource<Value: Sendable>: @unchecked Sendable {
                 }
             }
         })
+    }
+}
+
+// Tests/{swift_module_prefix}KernelTests/SdkStateSourceTests.swift
+import Testing
+
+import {swift_module_prefix}Kernel
+
+@Suite("SdkStateSource conflation")
+struct SdkStateSourceTests {
+    private struct Tick: Sendable {
+        let count: Int
+    }
+
+    @Test("Equal consecutive states are skipped; a changed state reaches the reader")
+    func equalStatesAreConflated() async {
+        let source = SdkStateSource(1)
+        var reader = source.stream.changes().makeAsyncIterator()
+        #expect(await reader.next() == 1)
+        source.send(1)
+        source.send(2)
+        source.send(2)
+        source.send(1)
+        #expect(await reader.next() == 2)
+        #expect(await reader.next() == 1)
+        #expect(source.value == 1)
+    }
+
+    @Test("A non-Equatable state is delivered on every send")
+    func nonEquatableStatesAreAllDelivered() async {
+        let source = SdkStateSource(Tick(count: 0))
+        var reader = source.stream.changes().makeAsyncIterator()
+        #expect(await reader.next()?.count == 0)
+        source.send(Tick(count: 0))
+        #expect(await reader.next()?.count == 0)
     }
 }
 

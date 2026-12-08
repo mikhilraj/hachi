@@ -6,7 +6,7 @@
 category = "models"
 layer = "api"
 description = '''
-The public models a surface returns: `FineEvent`, `PendingApproval`, `DeskDigest`, `RunProgress`, `RunState`, `Receipt`, `Loadable<Value>`. A model mirrors one core record or event without the `Record`/`Dto` suffix and is built by the surface from an application DTO. It carries public api types and kernel values only, so a host never sees a generated bridge type, an application type or a domain value. Every declaration has a `Since:` section. A hierarchy over wire variants carries `unknown(raw:)` and grows additively within a MAJOR; an unrecognised variant is absorbed, never thrown, so a newer core never fails an older stream. A model is a value: immutable, `Sendable`, and `Equatable` where the host compares or keys by it.
+The public models a surface returns: `FineEvent`, `PendingApproval`, `DeskDigest`, `RunProgress`, `RunState`, `DeskReceipt`, `Loadable<Value>`. A model mirrors one core record or event without the `Record`/`Dto` suffix and is built by the surface from an application DTO. It carries public api types and kernel values only, so a host never sees a generated bridge type, an application type or a domain value. Every declaration has a `Since:` section. A hierarchy over wire variants carries `unknown(raw:)` and grows additively within a MAJOR; an unrecognised variant is absorbed, never thrown, so a newer core never fails an older stream. A model is a value: immutable, `Sendable`, and `Equatable` where the host compares or keys by it.
 '''
 swift_type = "struct"
 file_pattern = "{Noun}.swift"
@@ -495,6 +495,31 @@ struct FineEventTests {
         #expect(settlement.receiptNumber == "LN-2026-0031")
     }
 
+    /// A schedule keeps one currency and reports an overflowing balance instead of trapping.
+    @Test
+    func fineScheduleRefusesMixedCurrencyAndOverflow() throws {
+        let gbp = try #require(CurrencyCode(alpha3: "GBP"))
+        let eur = try #require(CurrencyCode(alpha3: "EUR"))
+        let fineId = try FineId(validating: "fine-1042")
+        let schedule = try FineSchedule(
+            fineId: fineId, total: Money(minorUnits: 7_500, currency: gbp),
+            paid: Money(minorUnits: 2_500, currency: gbp), nextDueAt: nil, receiptCount: 1
+        )
+        #expect(schedule.remaining == Money(minorUnits: 5_000, currency: gbp))
+        #expect(throws: SdkError.invalidInput(code: ErrorCodes.validationFailed)) {
+            try FineSchedule(
+                fineId: fineId, total: Money(minorUnits: 7_500, currency: gbp),
+                paid: Money(minorUnits: 2_500, currency: eur), nextDueAt: nil, receiptCount: 1
+            )
+        }
+        #expect(throws: SdkError.invalidInput(code: ErrorCodes.validationFailed)) {
+            try FineSchedule(
+                fineId: fineId, total: Money(minorUnits: .min, currency: gbp),
+                paid: Money(minorUnits: 1, currency: gbp), nextDueAt: nil, receiptCount: 1
+            )
+        }
+    }
+
     /// A failed read carries a public error, not a thrown bridge error.
     @Test
     func loadableFailureCarriesSdkError() {
@@ -528,7 +553,7 @@ public extension DeskDigest {
     }
 }
 
-// Sources/{swift_module_prefix}LendingApi/Models/Receipt.swift
+// Sources/{swift_module_prefix}LendingApi/Models/DeskReceipt.swift
 import {swift_module_prefix}Kernel
 
 /// One receipt the desk issued.
@@ -632,7 +657,7 @@ public struct LoanSummary: Sendable, Equatable {
     }
 }
 
-// Sources/{swift_module_prefix}LendingApi/Models/Hold.swift
+// Sources/{swift_module_prefix}LendingApi/Models/DeskHold.swift
 import {swift_module_prefix}Kernel
 
 /// One hold the desk placed on a loan.
@@ -698,7 +723,7 @@ public enum DeskItem: Sendable, Equatable {
     case renewal(PendingApproval)
 
     /// A hold the desk placed.
-    case hold(Hold)
+    case hold(DeskHold)
 
     /// A fine alert the core raised.
     case fine(FineAlert)
@@ -719,10 +744,10 @@ public enum DeskItem: Sendable, Equatable {
     }
 }
 
-// Sources/{swift_module_prefix}LendingApi/Models/Receipt+Host.swift
+// Sources/{swift_module_prefix}LendingApi/Models/DeskReceipt+Host.swift
 import {swift_module_prefix}Kernel
 
-public extension Receipt {
+public extension DeskReceipt {
     /// The one-line text a host shows under a receipt row.
     ///
     /// The amount is already in pence, so the host formats it with its own currency rules;
@@ -734,6 +759,7 @@ public extension Receipt {
 
 
 // Sources/{swift_module_prefix}LendingApi/Models/FineSchedule.swift
+import {swift_module_prefix}CommonApi
 import {swift_module_prefix}Kernel
 
 /// The desk's payment schedule for one settled or open fine.
@@ -761,27 +787,35 @@ public struct FineSchedule: Sendable, Equatable {
     /// The number of receipts issued against the fine.
     public let receiptCount: Int
 
-    /// The amount still owed, in minor units.
-    public var remaining: Money {
-        return Money(minorUnits: total.minorUnits - paid.minorUnits, currency: total.currency)
-    }
+    /// The amount still owed, in minor units, in the schedule's one currency.
+    public let remaining: Money
 
     /// True when the fine is fully paid and no instalment remains.
     public var isClosed: Bool {
         return remaining.minorUnits == 0 && nextDueAt == nil
     }
 
-    /// Assigns the validated fields across package target boundaries.
+    /// Checks that `total` and `paid` share one currency and that the remaining balance fits
+    /// the minor-unit range, then assigns the fields across package target boundaries.
+    ///
+    /// Throws:
+    /// `SdkError.invalidInput(code: ErrorCodes.validationFailed)` when the currencies differ or
+    /// `total - paid` would overflow; an overflow is reported, never trapped.
     package init(
         fineId: FineId,
         total: Money,
         paid: Money,
         nextDueAt: Timestamp?,
         receiptCount: Int
-    ) {
+    ) throws {
+        let (owed, overflow) = total.minorUnits.subtractingReportingOverflow(paid.minorUnits)
+        guard total.currency == paid.currency, !overflow else {
+            throw SdkError.invalidInput(code: ErrorCodes.validationFailed)
+        }
         self.fineId = fineId
         self.total = total
         self.paid = paid
+        self.remaining = Money(minorUnits: owed, currency: total.currency)
         self.nextDueAt = nextDueAt
         self.receiptCount = receiptCount
     }
@@ -1114,18 +1148,6 @@ public struct Renewal: Sendable, Equatable {
         self.fee = fee
     }
 }
-
-// Sources/{swift_module_prefix}LendingApi/Models/Receipt.swift
-/// The public receipt name; its backing value is declared in this Api target.
-public typealias Receipt = DeskReceipt
-
-// Sources/{swift_module_prefix}LendingApi/Models/Hold.swift
-/// The public hold name; its backing value is declared in this Api target.
-public typealias Hold = DeskHold
-
-// Sources/{swift_module_prefix}LendingApi/Models/RenewalOutcome.swift
-/// The completed public renewal outcome shares the public renewal value.
-public typealias RenewalOutcome = Renewal
 
 // Sources/{swift_module_prefix}LendingApi/Models/LoanEvent.swift
 import {swift_module_prefix}Kernel

@@ -777,7 +777,8 @@ public actor FakeMembers: Members {
     private var nextFailure: SdkError?
     /// The refused-code slot; only `verifyOtp` reads it, so `signIn` and `setLanguage` ignore it.
     private var nextVerifyFailure: SdkError?
-    private var nextChallenge: OtpChallenge?
+    /// The scripted challenges, consumed first in, first out, one per signIn.
+    private var challengeReplies: [OtpChallenge] = []
 
     public init() {
         guard let english = try? LanguageTag(validating: "en") else {
@@ -801,12 +802,13 @@ public actor FakeMembers: Members {
         nextVerifyFailure = .codeRefused(code: ErrorCodes.unauthenticated)
     }
 
-    /// Sets the challenge the next signIn returns.
+    /// Queues a challenge; each signIn consumes the oldest queued one.
     public func scriptChallenge(_ challenge: OtpChallenge) {
-        nextChallenge = challenge
+        challengeReplies.append(challenge)
     }
 
-    /// Records the phone and returns the scripted challenge, or throws the armed `SdkError`.
+    /// Records the phone and returns the oldest scripted challenge, or a fixture challenge for
+    /// `phone` when none is queued; throws the armed `SdkError` instead when one is set.
     public func signIn(phone: PhoneNumber) async throws -> OtpChallenge {
         calls.append(.signIn(phone: phone))
         signInCalls.append(phone)
@@ -814,7 +816,7 @@ public actor FakeMembers: Members {
             nextFailure = nil
             throw error
         }
-        if let nextChallenge { return nextChallenge }
+        if !challengeReplies.isEmpty { return challengeReplies.removeFirst() }
         return try OtpChallenge(
             phone: phone,
             correlationId: CorrelationId(validating: "00000000-0000-4000-8000-000000000020"),
@@ -874,6 +876,32 @@ func refusedCodeFailsOnlyTheNextVerify() async throws {
     #expect(await fake.language() == welsh)
     #expect(await fake.signInCalls == [phone])
     #expect(await fake.verifyOtpCalls.count == 2)
+}
+
+@Test("Scripted challenges answer signIn first in, first out, and each is consumed once")
+func scriptedChallengesAreConsumedInOrder() async throws {
+    let fake = FakeMembers()
+    let phone = try PhoneNumber(e164: "+447700900123")
+    let first = try OtpChallenge(
+        phone: phone,
+        correlationId: CorrelationId(validating: "00000000-0000-4000-8000-000000000031"),
+        expiresAt: Timestamp(unixMillis: 1_793_491_200_000)
+    )
+    let second = try OtpChallenge(
+        phone: phone,
+        correlationId: CorrelationId(validating: "00000000-0000-4000-8000-000000000032"),
+        expiresAt: Timestamp(unixMillis: 1_793_491_260_000)
+    )
+    await fake.scriptChallenge(first)
+    await fake.scriptChallenge(second)
+
+    #expect(try await fake.signIn(phone: phone) == first)
+    #expect(try await fake.signIn(phone: phone) == second)
+    let fixture = try await fake.signIn(phone: phone)
+    #expect(fixture != first)
+    #expect(fixture != second)
+    #expect(fixture.phone == phone)
+    #expect(await fake.signInCalls == [phone, phone, phone])
 }
 '''
 
@@ -1130,7 +1158,7 @@ public struct FinesStub: Fines {
     }
 
     /// This balance-only stub has no scripted settlement.
-    public func settle(fineID: FineId) async throws -> Receipt {
+    public func settle(fineID: FineId) async throws -> DeskReceipt {
         throw SdkError.unavailable(code: ErrorCodes.deviceUnavailable)
     }
 }
