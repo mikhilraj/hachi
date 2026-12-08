@@ -5612,7 +5612,7 @@ class _DeclTsScope:
     def pattern_init(self, kind, owner):
         self.pattern_kind = kind
         self.pattern_owner = owner
-        self.pattern_stage = "in" if kind == "in-group" else "start"
+        self.pattern_stage = "in" if kind in {"in-group", "in-index"} else "start"
         self.pattern_questions = 0
 
     def _pattern_clear(self):
@@ -5631,21 +5631,18 @@ class _DeclTsScope:
             return
         kind, stage = self.pattern_kind, self.pattern_stage
         nested = token in {"(", "[", "{"}
-        if kind == "key-index":
-            if token == "]":  # T[] is an array type. A value index needs an expression.
-                self._pattern_fail()
-                return
-            self.pattern_kind = kind = "key-expression"
         if kind in {"expression", "key-expression"}:
             return kind if nested else None
-        if kind in {"computed", "in-group"}:
+        if kind in {"computed", "in-group", "in-index"}:
+            # A unary keyword can itself name a type before extends, a union or a dot.
+            after_value = stage in {"in-type-prefix", "in-operand", "in-unary"}
             # An index signature has a bare colon. A conditional key pairs it with '?'.
-            if token == ("]" if kind == "computed" else ")"):
-                if stage == "start" or self.pattern_questions:
+            if token == (")" if kind == "in-group" else "]"):
+                if stage == "start" or (kind == "in-index" and stage == "in") or self.pattern_questions:
                     self._pattern_fail()
             elif kind == "computed" and token == ":" and not self.pattern_questions:
                 self._pattern_fail()
-            elif stage in {"in-type-prefix", "in-operand"} and name == "extends":
+            elif after_value and name == "extends":
                 self._pattern_fail()
             elif stage == "in-type-prefix" and (name and name not in {"as", "satisfies", "in", "instanceof"}
                                                 or number or token in {"{", "'", '"'}):
@@ -5653,19 +5650,24 @@ class _DeclTsScope:
             else:
                 # Grouping and property access continue the operand of 'in'.
                 # Assertions start a type where a suffix such as T[] is valid.
-                if token == "(" and stage == "in":
+                if token == "(" and stage in {"in", "in-type-prefix", "in-unary"}:
                     self.pattern_stage = "in-operand"
                     return "in-group"
                 if stage in {"in-type-prefix", "in-operand"} and token == "[":
                     self.pattern_stage = "in-operand"
-                    return "key-index"
-                if stage in {"in-type-prefix", "in-operand"} and token == ".":
+                    return "in-index"
+                if after_value and token == ".":
                     self.pattern_stage = "in-member"
                 elif stage == "in-member" and name:
                     self.pattern_stage = "in-operand"
                 elif stage == "in" and name in {"keyof", "readonly", "unique", "infer"}:
                     self.pattern_stage = "in-type-prefix"
-                elif stage == "in" and name and name not in {"await", "yield", "typeof", "void", "new", "delete"}:
+                elif stage == "in" and name in {"await", "yield", "typeof", "void", "new", "delete"}:
+                    self.pattern_stage = "in-unary"
+                elif ((after_value and token in {"|", "&"})
+                      or (stage in {"in", "in-unary"} and token in {"+", "-", "~", "!"})):
+                    self.pattern_stage = "in"
+                elif stage in {"in", "in-unary"} and (name or number or token in {"'", '"', "`", "[", "{"}):
                     self.pattern_stage = "in-operand"
                 elif stage == "start" and name:
                     self.pattern_stage = "first-name"
@@ -5685,7 +5687,7 @@ class _DeclTsScope:
             return "expression" if nested else None
         if token == close and stage in {"start", "key", "bound", "rest-bound", "default"}:
             return
-        if token == "," and (stage in {"key", "bound", "rest-bound", "default"}
+        if token == "," and (stage in {"key", "bound", "default"}
                              or (stage == "start" and kind == "arr")):
             self.pattern_stage = "start"
         elif token == "=" and stage in {"key", "bound"}:
@@ -5747,7 +5749,7 @@ def _decl_scan_strings_and_comments(text, lang, *, mask_strings=False, strip_com
             if frame.pattern_owner and frame.pattern_owner.param_head == "pattern":
                 # Computed property names can contain expressions even in a grouped
                 # type. A binding-only form, such as a default, requires a signature.
-                if frame.pattern_kind not in {"computed", "in-group", "key-expression", "key-index"}:
+                if frame.pattern_kind not in {"computed", "in-group", "key-expression", "in-index"}:
                     owner = frame.pattern_owner
                     owner.requires_signature = owner.requires_signature or "parameters"
                 break
@@ -6224,7 +6226,7 @@ def _decl_scan_strings_and_comments(text, lang, *, mask_strings=False, strip_com
                     ts_previous = "is-predicate"
                 elif (value in {"void", "await", "yield"} and (scope.type_expr or pending_decl or scope.class_method_return)
                       and ts_previous in {"as", "satisfies", "=>", ":", "=", "|", "&", "<", ",", "(", "?", "is-predicate",
-                                          "keyof", "typeof"}):
+                                          "keyof", "typeof", "asserts"}):
                     ts_previous = "literal"
                 elif (value == "of" and scope.in_for and not scope.type_expr and scope.var_decl != "initializer"
                       and ts_previous not in _DECL_TS_REGEX_AFTER

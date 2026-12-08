@@ -236,9 +236,45 @@ class DeclarationLexerTests(unittest.TestCase):
             "{ [k in (obj[key])]: value }", "{ [k in ns.values[i]]: value }",
             "{ [k in (obj as T[])]: value }", "{ [k in ns.values as T[]]: value }",
             "{ [k in ((): number => 1)]: value }",
+            "{ [k in left | right[index]]: value }", "{ [k in keyof(table)[index]]: value }",
+            "{ [k in typeof (table[index])]: value }", "{ [k in typeof []]: value }",
+            "{ [k in -values[index]]: value }", "{ [k in table[other[index]]]: value }",
+            "{ [k in table[other as Key[]]]: value }", "{ [k in { a: value }]: value }",
+            "{ [k in [first, second]]: value }",
         ):
             with self.subTest(pattern=pattern):
                 self.assert_ts_division(f"const r = makeFn<({pattern}) => void>")
+
+    def test_mapped_type_operands_in_arrow_return_annotations(self):
+        for operand in (
+            "T | U[]", "T & U[]", "T | U extends X ? A : B", "T | keyof U",
+            "T | keyof { a: number }", "T | readonly string[]", "T | (keyof U)[]", "T | infer U",
+            "T | unique symbol", "{ a: number }[]", "[A, B][]", '"a"[]', "keyof (A)[]",
+            "keyof (A | B) extends C ? D : E", "(T | U[])", "T[keyof U]", "T[U[]]",
+            "T[U extends X ? A : B]", "string & keyof T", "(A) | (B[])", "typeof obj[]",
+            "typeof obj.a[]", "typeof obj extends X ? A : B", "-1 | U[]", "-1 extends A ? B : C",
+            "T | U[] as K", "T[U[keyof V]]", "T[U[V[]]]", "`key`[]", "`key${U}`[]", "42[]", "T[keyof (A)[]]",
+            "void extends A ? B : C", "yield & U[]", "await.X[]",
+        ):
+            with self.subTest(operand=operand):
+                code = (f"const r = a < ((): ({{ [K in {operand}]: number }}) => 0) > "
+                        "/FakeRegexType.foo()/i / 1; const y = 1 as UndeclaredBogusType; const z = 1 / 2;")
+                uses = check_config._decl_type_uses(code, "typescript")
+                self.assertIn(("UndeclaredBogusType", 0, "cast"), uses)
+                self.assertNotIn("FakeRegexType", [name for name, _, _ in uses])
+
+    def test_rest_binding_trailing_comma(self):
+        for kind, close in (("arr", "]"), ("obj", "}")):
+            for end in (",", close):
+                with self.subTest(kind=kind, end=end):
+                    owner = check_config._DeclTsScope()
+                    owner.param_head = "pattern"
+                    scope = check_config._DeclTsScope()
+                    scope.pattern_init(kind, owner)
+                    scope.pattern_token("...", None, None)
+                    scope.pattern_token("r", "rest", None)
+                    scope.pattern_token(end, None, None)
+                    self.assertEqual(owner.param_head, "invalid" if end == "," else "pattern")
 
     def test_parenthesized_types_and_values_with_possible_bindings(self):
         for result in ("{ [k: string]: number }", "{ [f(k) + 1]: void }", "[number, string?]", "{ return }"):
@@ -258,6 +294,15 @@ class DeclarationLexerTests(unittest.TestCase):
                 code = (f"class C {{ k: {operand}\n"
                         "f(): void { lbl: { break lbl; } /FakeRegexType.foo()/i; } }")
                 self.assertNotIn("FakeRegexType", [name for name, _, _ in check_config._decl_type_uses(code, "typescript")])
+
+    def test_division_after_asserts_keyword_parameter(self):
+        for name in ("await", "yield"):
+            for gap in (" ", "\n"):
+                with self.subTest(name=name, gap=gap):
+                    code = (f"const r = fn as ({name}: any) => asserts {name}{gap}/ 1; "
+                            "const y = 1 as UndeclaredBogusType; const z = 1 / 2;")
+                    self.assertIn(("UndeclaredBogusType", code.count("\n"), "cast"),
+                                  check_config._decl_type_uses(code, "typescript"))
 
     def test_predicate_return_types_preserve_slash_context(self):
         for keyword in ("void", "await", "yield"):
@@ -842,6 +887,8 @@ class BoundaryLexerTests(unittest.TestCase):
             self.assert_boundary_cases(path, (after_prefix(p, statement) for p in prefixes), diagnostic)
         self.assert_boundary_cases("web/apps/portal/src/a.js", lexer_cases("js-local", "js-ts-local"))
         self.assert_boundary_cases("web/apps/portal/src/a.ts", lexer_cases("ts-local", "js-ts-local"))
+        self.assert_boundary_cases("web/apps/portal/src/a.ts", lexer_cases("ts-source"),
+                                   "import specifier '../../../../backend/src'")
 
     def test_javascript_function_and_class_expression_division(self):
         statement = 'import { Secret } from "../../../../backend/src"'

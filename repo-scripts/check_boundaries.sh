@@ -388,6 +388,9 @@ EOF
       vite-source)
         self_test_one_file web/apps/portal/vite.config.ts "runtime alias $line" 1 "Vite alias '../../../backend/src'" <<<"$source"
         ;;
+      ts-source)
+        self_test_one_file web/apps/portal/src/a.ts "runtime import $line" 1 "import specifier '../../../../backend/src'" <<<"$source"
+        ;;
       gradle|gradle-local)
         want=1; diagnostic=":sdk:testing is a test-only sdk project"
         if [ "$group" = gradle-local ]; then want=0; diagnostic="check-boundaries: OK"; fi
@@ -5901,7 +5904,7 @@ gradle_project_decls() {
           q = c
         } else if (c == left) {
           d++
-        } else if (c == right && !(right == ">" && substr(s, i-1, 1) == "-")) {
+        } else if (c == right && !(right == ">" && i > 1 && substr(s, i-1, 1) == "-")) {
           d--
           if (d == 0) return i
         }
@@ -6161,7 +6164,7 @@ gradle_project_decls() {
       if (s ~ />$/) {
         for (i = length(s); i > 0; i--) {
           c = substr(s, i, 1)
-          if (c == ">" && substr(s, i-1, 1) != "-") d++
+          if (c == ">" && (i == 1 || substr(s, i-1, 1) != "-")) d++
           else if (c == "<" && !--d) break
         }
         if (!i) return s
@@ -8143,30 +8146,40 @@ if [ -d web ]; then
       # Follow only the binding interpretation of a possible parameter. A bad
       # binding can still be a valid parenthesized type, until an arrow or a
       # signature requires parameters. Expression groups own their delimiters.
-      function pattern_step(pat, d, heads, kind, value, p, question,   group, state, close_p, owner, operand, after_value) {
+      function pattern_step(pat, d, heads, kind, value, p, question,   group, state, close_p, owner, operand, after_value, starts_operand) {
         group = pat[d,"kind"]; state = pat[d,"state"]; owner = pat[d,"owner"]
         close_p = (group == "obj" ? "}" : "]")
         if (group == "key" || group == "key-expr") {
           # A mapped key starts with a name and the in operator. Its operand may be
           # parenthesized or qualified. An assertion starts a separate type.
           operand = pat[d,"in-operand"]
-          after_value = (operand != "" && operand !~ /^(key-name|in-start|member-name)$/)
+          # A unary keyword can itself name a type before extends, a union or a dot.
+          after_value = (operand == "value" || operand == "type-prefix" || operand == "unary")
+          starts_operand = (operand == "in-start" || operand == "unary")
           if ((after_value && kind == "word" && value == "extends") ||
-              (operand ~ /^(keyof|readonly|unique|infer)$/ && (kind ~ /^(string|number)$/ || p == "{" ||
+              (operand == "type-prefix" && (kind ~ /^(string|number)$/ || p == "{" ||
                (kind == "word" && value !~ /^(as|satisfies|in|instanceof)$/))))
             return pattern_fail(pat, d, heads)
           if (p ~ /^[(\[{]$/) pattern_push(pat, d+1, owner, "key-expr")
           delete pat[d,"in-operand"]
           if (group == "key" && state == "entry" && kind == "word") pat[d,"in-operand"] = "key-name"
           else if (operand == "key-name" && kind == "word" && value == "in") pat[d,"in-operand"] = "in-start"
-          else if (operand == "in-start" && kind == "word") pat[d,"in-operand"] = value
-          else if (operand == "in-start" && p == "(") {
+          else if ((after_value && p ~ /^[|&]$/) || (starts_operand && p ~ /^[+~!-]$/))
+            pat[d,"in-operand"] = "in-start"
+          else if ((starts_operand || operand == "type-prefix") && p == "(") {
             pat[d+1,"in-operand"] = "in-start"
             pat[d,"in-operand"] = "value"
-          } else if (after_value && p == ".") pat[d,"in-operand"] = "member-name"
+          } else if (operand == "in-start" && kind == "word" && value ~ /^(keyof|readonly|unique|infer)$/)
+            pat[d,"in-operand"] = "type-prefix"
+          else if (operand == "in-start" && kind == "word" && value ~ /^(await|yield|typeof|void|new|delete)$/)
+            pat[d,"in-operand"] = "unary"
+          else if (starts_operand && (kind ~ /^(word|string|number|static_template|expression)$/ || p ~ /^[[{]$/))
+            pat[d,"in-operand"] = "value"
+          else if (after_value && p == ".") pat[d,"in-operand"] = "member-name"
           else if (operand == "member-name" && kind == "word") pat[d,"in-operand"] = "value"
-          else if (after_value && p == "[" && operand !~ /^(await|yield|typeof|void|new|delete)$/) {
+          else if (after_value && p == "[") {
             pat[d+1,"state"] = "index-start"
+            pat[d+1,"in-operand"] = "in-start"
             pat[d,"in-operand"] = "value"
           }
         } else if ((group == "expr" || state ~ /^default/) && p ~ /^[(\[{]$/)
@@ -8193,7 +8206,7 @@ if [ -d web ]; then
           return
         }
         if (p == close_p && state ~ /^(entry|shorthand|after|after-rest)$/) return
-        if (p == "," && (state ~ /^(shorthand|after|after-rest)$/ || (state == "entry" && group == "arr")))
+        if (p == "," && (state ~ /^(shorthand|after)$/ || (state == "entry" && group == "arr")))
           pat[d,"state"] = "entry"
         else if (p == "=" && state ~ /^(shorthand|after)$/) pat[d,"state"] = "default-start"
         else if (p == "." && state == "entry") pat[d,"state"] = "dot2"
@@ -8232,9 +8245,10 @@ if [ -d web ]; then
         newline = (line > last_line)
         last_line = FNR
         punct = (kind == "punct" ? value : "")
-        question = (punct == "?" && two != "??" && substr(s, i-1, 1) != "?" &&
+        question = (punct == "?" && two != "??" && (i == 1 || substr(s, i-1, 1) != "?") &&
                     (two != "?." || substr(s, i+2, 1) ~ /[0-9]/))
-        if (binding[depth,"kind"]) {
+        if (question && case_clause[depth]) case_clause[depth]++
+        if (binding[depth,"kind"] && !(kind == "expression" && template_mode[sp] == "expr")) {
           owner = pattern_step(binding, depth, param_head, kind, value, punct, question)
           if (owner && binding_required[owner]) value_expression()
         }
@@ -8802,8 +8816,8 @@ if [ -d web ]; then
                       var_decl[depth] != "initializer" && previous !~ /^(let|var|const|as|satisfies)$/)
             regex_ok = (!member && (for_of || word ~ /^(return|case|throw|typeof|instanceof|void|delete|in|yield|await|else|do|export|default)$/))
             if (word ~ /^(void|await|yield)$/ && (type_expr[depth] || pending_decl()) &&
-                previous ~ /^(as|satisfies|=>|:|=|\||&|<|,|\(|\?|is-predicate|keyof|typeof)$/) regex_ok = 0
-            if (word ~ /^(void|await|yield)$/ && class_member_type[depth] && previous ~ /^(=>|:|statement-colon|\||&|is-predicate|keyof|typeof)$/) regex_ok = 0
+                previous ~ /^(as|satisfies|=>|:|=|\||&|<|,|\(|\?|is-predicate|keyof|typeof|asserts)$/) regex_ok = 0
+            if (word ~ /^(void|await|yield)$/ && class_member_type[depth] && previous ~ /^(=>|:|statement-colon|\||&|is-predicate|keyof|typeof|asserts)$/) regex_ok = 0
             predicate = (!member && word == "is" && !newline && predicate_name && previous ~ /^[A-Za-z_$]/)
             predicate_name = (!member && previous ~ /^(=>|:|statement-colon|asserts)$/)
             if (for_of && !member) {
@@ -8836,8 +8850,6 @@ if [ -d web ]; then
           }
           optional_member = (method_name && c ~ /^[!?]$/)
           statement_colon = 0
-          if (case_clause[depth] && c == "?" && two !~ /^\?[?.]$/ && substr(s, i-1, 1) != "?")
-            case_clause[depth]++
           if (c == ":") {
             if (case_clause[depth]) statement_colon = (--case_clause[depth] == 0)
             else statement_colon = (label && (!depth || block_body[depth]))
