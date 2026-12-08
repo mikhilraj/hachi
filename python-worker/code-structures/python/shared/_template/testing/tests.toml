@@ -12,7 +12,7 @@
 [metadata]
 category = "tests"
 layer = "shared"
-description = "The test modules that exercise these failure paths: a retried start while STARTING, a stop while STOPPING and while STARTING, a speech failure after the media leg attached, a detach failure during stop, an opened webhook that still lets start succeed, the webhook 5xx/429/4xx retry rules, a backend base URL with a path, the 401/401/503 control answers through the real app factory, a speech stream that closes cleanly versus errors or ends unexpectedly while LIVE, a lifecycle body with call_id, the polling speech adapter, the telephony adapter's two posts through the one HTTP owner, the render adapter's CDP guard, loopback egress proxy and supervised helper process, the three tool routes, ToolService and the OCR adapter, and the contract tests. The signing vector, product log-field allow-list and inline-source backend_string_constants parser units are worker-only. Protocol-version and tool-path parity modules are emitted only when rust-backend is active. HTTP shutdown races use local socket pairs and loopback listeners, and the render egress-proxy tests use loopback sockets. The render supervisor and OCR adapter use stand-in child processes of the test interpreter."
+description = "The test modules that exercise these failure paths: a retried start while STARTING, a stop while STOPPING and while STARTING, a speech failure after the media leg attached, a detach failure during stop, an opened webhook that still lets start succeed, the webhook 5xx/429/4xx retry rules, a backend base URL with a path, the 401/401/503 control answers through the real app factory, a speech stream that closes cleanly versus errors or ends unexpectedly while LIVE, a lifecycle body with call_id, the polling speech adapter, the telephony adapter's two posts through the one HTTP owner, the render adapter's CDP guard, loopback egress proxy and supervised helper process, the three tool routes, ToolService and the OCR adapter, and the contract tests. The signing vector, product log-field allow-list and inline-source backend_string_constants parser units are worker-only. Protocol-version and tool-path parity modules are emitted only when rust-backend is active. HTTP shutdown races use local socket pairs and loopback listeners, the render egress-proxy tests use loopback sockets, and the lifespan module's SIGTERM test runs the real uvicorn CLI as a child process on a 127.0.0.1 port. The render supervisor and OCR adapter use stand-in child processes of the test interpreter."
 language = "python"
 python_kind = "module"
 
@@ -51,7 +51,7 @@ log_field_allowlist_test = "tests/contract/test_log_field_allowlist.py"
 # ============================================================
 [structure]
 mirrors_source_tree = true
-no_network = "every app is called over httpx.ASGITransport and every outbound answer is an httpx.MockTransport, except where HTTP shutdown and post-close refusal tests in tests/infrastructure/http/test_http_client.py use httpx's transport with an in-memory stream, an unnamed socket pair supplied at the connect step or a test-owned 127.0.0.1 listener. tests/test_main.py also patches httpcore.AnyIOBackend.connect_tcp to run real httpcore over an in-memory stream for the lifespan test; no test resolves a name or leaves the machine. The render adapter's per-render egress proxy is the layer's only socket listener: tests/infrastructure/browser/test_playwright_renderer.py reaches it on 127.0.0.1 through a fake browser and gives it a test-owned 127.0.0.1 listener as the checked upstream. The same module starts stand-in helper processes of the test interpreter for the render supervisor, and tests/infrastructure/ocr/test_tesseract_ocr.py starts stand-in CLI processes of it in the OCR adapter's place; none opens a socket"
+no_network = "every app is called over httpx.ASGITransport and every outbound answer is an httpx.MockTransport, except where HTTP shutdown and post-close refusal tests in tests/infrastructure/http/test_http_client.py use httpx's transport with an in-memory stream, an unnamed socket pair supplied at the connect step or a test-owned 127.0.0.1 listener. tests/test_main.py also patches httpcore.AnyIOBackend.connect_tcp to run real httpcore over an in-memory stream for the lifespan test, and its SIGTERM test starts the real uvicorn CLI as a child process listening on a 127.0.0.1 port and reached only over loopback, with a stand-in for the Docling helper; no test resolves a name or leaves the machine. The render adapter's per-render egress proxy is the layer's only socket listener: tests/infrastructure/browser/test_playwright_renderer.py reaches it on 127.0.0.1 through a fake browser and gives it a test-owned 127.0.0.1 listener as the checked upstream. The same module starts stand-in helper processes of the test interpreter for the render supervisor, and tests/infrastructure/ocr/test_tesseract_ocr.py starts stand-in CLI processes of it in the OCR adapter's place; none opens a socket"
 no_sleep = "asyncio.Event gates replace a sleep, so a race is deterministic"
 fakes = "the tests use the conftest fakes and never a mocking library"
 errors = "a failure path is asserted by type, state, recorded leg call and lifecycle event"
@@ -169,6 +169,26 @@ async def _start(service: MediaSessionService) -> MediaSession:
         correlation_id=_CORRELATION,
         language="en-GB",
         stream_url=_STREAM_URL,
+    )
+
+
+async def _start_second(service: MediaSessionService) -> MediaSession:
+    """Starts one session for a second synthetic call, bounded so a gated attach cannot hang.
+
+    Args:
+        service: The service under test.
+
+    Returns:
+        The session the service returns.
+    """
+    return await asyncio.wait_for(
+        service.start_session(
+            call_id=CallSessionId("call-0002"),
+            correlation_id=CorrelationId("corr-0002"),
+            language="en-GB",
+            stream_url=_STREAM_URL,
+        ),
+        1,
     )
 
 
@@ -332,10 +352,10 @@ async def test_speech_failure_after_attach_releases_the_media_leg() -> None:
     assert [event[2] for event in sink.lifecycle_events] == ["failed"]
 
 
-async def test_detach_failure_during_stop_still_ends_failed_and_frees_the_slot(
+async def test_detach_failure_during_stop_ends_failed_and_the_leg_keeps_its_slot(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A detach failure leaves FAILED, frees the slot, emits failed and detaches once."""
+    """A detach failure ends FAILED and detaches once; the unreleased leg still holds capacity."""
     transport = FakeMediaTransport(fail_detach=True)
     detach_attempts = 0
     original_detach = transport.detach
@@ -366,6 +386,7 @@ async def test_detach_failure_during_stop_still_ends_failed_and_frees_the_slot(
     assert detach_attempts == 1
     assert session.media_session_id in service._media_attached
     assert registry.live_count == 0
+    assert service._held_count() == 1
     assert [event[2] for event in sink.lifecycle_events] == ["opened", "failed"]
     assert "closed" not in [event[2] for event in sink.lifecycle_events]
 
@@ -1437,6 +1458,78 @@ async def test_a_failed_release_holds_its_admission_slot_until_it_is_released() 
 
     admitted = await start("call-0003")
     assert admitted.state is MediaSessionState.LIVE
+
+
+async def test_a_start_stopped_mid_attach_holds_its_slot_until_its_late_leg_is_released() -> None:
+    """A stop while attach is pending frees no slot; a late leg whose release fails keeps it."""
+    transport = FakeMediaTransport()
+    transport.attach_gate = asyncio.Event()
+    registry = SessionRegistry()
+    service = _service(
+        transport=transport,
+        speech=FakeSpeech(),
+        sink=RecordingTranscriptSink(),
+        registry=registry,
+        clock=FrozenClock(),
+        session_limit=1,
+    )
+    first_task = asyncio.create_task(_start(service))
+    await asyncio.wait_for(transport.attach_started.wait(), 1)
+    starting = registry.find_by_call(call_id=_CALL)
+    assert starting is not None
+
+    failed = await service.stop_session(session_id=starting.media_session_id)
+
+    assert failed.state is MediaSessionState.FAILED
+    assert registry.live_count == 0
+    with pytest.raises(SessionLimitReachedError):
+        await _start_second(service)
+    transport._fail_detach = True
+    transport.attach_gate.set()
+    terminal = await asyncio.wait_for(first_task, 1)
+    assert terminal.state is MediaSessionState.FAILED
+    assert transport.open_legs == {failed.media_session_id}
+    with pytest.raises(SessionLimitReachedError):
+        await _start_second(service)
+
+    transport._fail_detach = False
+    await asyncio.wait_for(service.shutdown(), 1)
+    assert transport.open_legs == set()
+    admitted = await _start_second(service)
+    assert admitted.state is MediaSessionState.LIVE
+
+
+async def test_a_start_stopped_mid_attach_frees_its_slot_when_that_attach_fails() -> None:
+    """A stopped start whose attach then fails opened no leg, so its slot frees at once."""
+    transport = FakeMediaTransport(fail_attach=True)
+    transport.attach_gate = asyncio.Event()
+    registry = SessionRegistry()
+    service = _service(
+        transport=transport,
+        speech=FakeSpeech(),
+        sink=RecordingTranscriptSink(),
+        registry=registry,
+        clock=FrozenClock(),
+        session_limit=1,
+    )
+    first_task = asyncio.create_task(_start(service))
+    await asyncio.wait_for(transport.attach_started.wait(), 1)
+    starting = registry.find_by_call(call_id=_CALL)
+    assert starting is not None
+    await service.stop_session(session_id=starting.media_session_id)
+    with pytest.raises(SessionLimitReachedError):
+        await _start_second(service)
+
+    transport.attach_gate.set()
+    terminal = await asyncio.wait_for(first_task, 1)
+
+    assert terminal.state is MediaSessionState.FAILED
+    assert service._opening == set()
+    assert transport.attached == []
+    transport._fail_attach = False
+    admitted = await _start_second(service)
+    assert admitted.state is MediaSessionState.LIVE
+    await service.stop_session(session_id=admitted.media_session_id)
 
 
 async def test_shutdown_detaches_the_media_leg_at_once_while_a_speech_stop_stalls(
@@ -3728,9 +3821,10 @@ import socket
 from collections.abc import AsyncIterator, Callable
 
 import anyio
+import httpcore
 import httpx
 import pytest
-from anyio.abc import SocketStream
+from anyio.abc import ByteStream, SocketStream
 from httpcore._backends.anyio import AnyIOBackend, AnyIOStream
 
 from {worker_package}.application.errors import (
@@ -4265,6 +4359,84 @@ async def test_a_stream_closed_outside_shutdown_is_a_port_error(
     assert isinstance(raised.value, PortUnavailableError)
     assert isinstance(raised.value.__cause__, anyio.ClosedResourceError)
     assert transport.calls == 1
+
+
+class _ClosedConnection(ByteStream):
+    """A connection's byte stream that writes or reads as a stream closed under the attempt."""
+
+    def __init__(self, *, closed_on: str) -> None:
+        self._closed_on = closed_on
+
+    async def send(self, item: bytes) -> None:
+        """Takes the request bytes, or fails as a stream closed under the write.
+
+        Args:
+            item: The request bytes httpcore writes.
+
+        Raises:
+            anyio.ClosedResourceError: The stream was built to close under its write.
+        """
+        del item
+        if self._closed_on == "write":
+            raise anyio.ClosedResourceError
+
+    async def receive(self, max_bytes: int = 65536) -> bytes:
+        """Fails as a stream closed under the read.
+
+        Args:
+            max_bytes: The most bytes httpcore asks for.
+
+        Raises:
+            anyio.ClosedResourceError: Always, since the stream is closed under its reader.
+        """
+        del max_bytes
+        raise anyio.ClosedResourceError
+
+    async def send_eof(self) -> None:
+        """Ends the writing side; nothing is left to flush."""
+
+    async def aclose(self) -> None:
+        """Closes the stream, which holds no socket."""
+
+
+@pytest.mark.parametrize("closed_on", ["write", "read"])
+async def test_a_stream_closed_under_real_httpcore_is_one_attempt_and_a_port_error(
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+    closed_on: str,
+) -> None:
+    """Real httpcore wraps the closure in httpx's read or write error; it is never retried."""
+    connects = 0
+    backoffs: list[int] = []
+
+    async def connect(*_args: object, **_kwargs: object) -> AnyIOStream:
+        nonlocal connects
+        connects += 1
+        return AnyIOStream(_ClosedConnection(closed_on=closed_on))
+
+    async def backoff(attempt: int) -> None:
+        backoffs.append(attempt)
+
+    monkeypatch.setattr(AnyIOBackend, "connect_tcp", connect)
+    http = HttpClient(settings)
+    monkeypatch.setattr(http, "_backoff", backoff)
+    try:
+        with pytest.raises(PortError) as raised:
+            await asyncio.wait_for(
+                http.post_bytes("http://peer.invalid/closed", headers={}, content=b"{}"), 1
+            )
+    finally:
+        await asyncio.wait_for(http.aclose(), 1)
+
+    assert isinstance(raised.value, PortUnavailableError)
+    # httpcore reads for an answer after a failed write, so both closures surface as a read error;
+    # its pool re-raises that error `from None`, which keeps the closure only as its __context__.
+    cause = raised.value.__cause__
+    assert isinstance(cause, httpx.ReadError)
+    assert isinstance(cause.__cause__, httpcore.ReadError)
+    assert cause.__cause__.__cause__ is None
+    assert isinstance(cause.__cause__.__context__, anyio.ClosedResourceError)
+    assert (connects, backoffs) == (1, [])
 
 
 class _PooledNetworkStream:
@@ -5308,8 +5480,13 @@ Related_tickets: N/A
 from __future__ import annotations
 
 import asyncio
+import os
+import pathlib
+import signal
+import socket
+import sys
 from collections.abc import AsyncIterator
-from typing import cast
+from typing import Final, cast
 
 import httpcore
 import httpx
@@ -5330,7 +5507,13 @@ from {worker_package}.application.sessions.session_registry import (
     SessionRegistry,
 )
 from {worker_package}.application.sessions.transcript import SHUTDOWN_GRACE_SECONDS
+from {worker_package}.constants import errors as codes
+from {worker_package}.constants.worker_contract import (
+    CONTROL_PATH_HEALTH,
+    CONTROL_PATH_TOOL_EXTRACT,
+)
 from {worker_package}.infrastructure.config.settings import Settings
+from {worker_package}.infrastructure.extraction import docling_extractor
 from {worker_package}.infrastructure.http.http_client import HttpClient, build_http_client
 from {worker_package}.infrastructure.telephony.media_transport import (
     TelephonyMediaTransport,
@@ -5343,7 +5526,15 @@ from tests.conftest import (
     FrozenClock,
     GatedProcess,
     RecordingTranscriptSink,
+    json_body,
+    signed_headers,
 )
+
+# The documented launch command's flags after its factory, --host and --port: no access log and
+# a request drain of at most 2 s once the server is told to stop.
+_LAUNCH_FLAGS: Final = ("--no-access-log", "--timeout-graceful-shutdown", "2")
+# How long the live server may take to boot and answer its first signed health call.
+_BOOT_SECONDS: Final = 30.0
 
 
 class _HeldCloseAnswer(httpx.AsyncByteStream):
@@ -5856,6 +6047,165 @@ async def test_lifespan_kills_an_in_flight_extraction_as_shutdown_begins(
     with pytest.raises(ToolUnavailableError):
         await asyncio.wait_for(extraction, 1)
     assert helper.returncode is not None
+
+
+def _free_loopback_port() -> int:
+    """Returns a 127.0.0.1 port the kernel just handed out and that nothing listens on now."""
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port: int = probe.getsockname()[1]
+        return port
+
+
+def _server_program(pid_file: pathlib.Path) -> str:
+    """Returns the -c program that runs the uvicorn CLI unchanged over a hanging Docling helper.
+
+    Only the helper's argv is replaced: each conversion starts a child of the test interpreter
+    that writes its pid to pid_file and then sleeps, as a conversion that never ends would.
+
+    Args:
+        pid_file: Where the hanging helper writes its pid.
+
+    Returns:
+        The program; the command line after it is the uvicorn CLI's own.
+    """
+    hung = (
+        "import os, pathlib, time\n"
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()))\n"
+        "time.sleep(3600)\n"
+    )
+    return (
+        "import importlib, sys\n"
+        "import uvicorn\n"
+        f"extractor = importlib.import_module({docling_extractor.__name__!r})\n"
+        f"extractor._helper_command = lambda: (sys.executable, '-c', {hung!r})\n"
+        "uvicorn.main()\n"
+    )
+
+
+def _server_environment() -> dict[str, str]:
+    """Returns the test's environment with the worker package's own source root to import from."""
+    source_root = pathlib.Path(main_module.__file__).resolve().parents[1]
+    return {**os.environ, "PYTHONPATH": str(source_root), "PYTHONDONTWRITEBYTECODE": "1"}
+
+
+def _written_pid(pid_file: pathlib.Path) -> int | None:
+    """Returns the pid the hanging helper wrote, or None while it has not written it yet."""
+    text = pid_file.read_text() if pid_file.exists() else ""
+    return int(text) if text else None
+
+
+def _is_running(pid: int) -> bool:
+    """Tells whether a process with this pid still exists, a zombie included."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+async def _wait_until_serving(
+    client: httpx.AsyncClient, settings: Settings, server: asyncio.subprocess.Process
+) -> None:
+    """Polls the signed health route until the live server answers it, within _BOOT_SECONDS."""
+    async with asyncio.timeout(_BOOT_SECONDS):
+        while True:
+            assert server.returncode is None, "the live server exited while it booted"
+            headers = signed_headers(settings=settings, method="GET", path=CONTROL_PATH_HEALTH)
+            try:
+                answer = await client.get(CONTROL_PATH_HEALTH, headers=headers)
+            except httpx.TransportError:
+                await asyncio.sleep(0.05)
+                continue
+            assert answer.status_code == 200
+            return
+
+
+async def _wait_for_pid(pid_file: pathlib.Path) -> int:
+    """Waits until the hanging helper has written its pid, within _BOOT_SECONDS."""
+    async with asyncio.timeout(_BOOT_SECONDS):
+        while True:
+            pid = await asyncio.to_thread(_written_pid, pid_file)
+            if pid is not None:
+                return pid
+            await asyncio.sleep(0.02)
+
+
+async def test_sigterm_ends_the_live_server_within_the_grace_while_an_extraction_hangs(
+    settings: Settings,
+    tmp_path: pathlib.Path,
+) -> None:
+    """A real uvicorn on the documented flags exits within the grace of SIGTERM, helper reaped.
+
+    The server runs the uvicorn CLI on 127.0.0.1 with the documented launch flags; only the
+    Docling helper's argv is a hanging stand-in. SIGTERM lands while the extraction waits on it:
+    the lifespan's chained handler kills the helper at once, so the extraction answers 502
+    WORKER_TOOL_UNAVAILABLE before the server's 2 s drain bound would have cancelled it, the
+    process exits within SHUTDOWN_GRACE_SECONDS of the signal and the helper no longer exists.
+    """
+    pid_file = tmp_path / "helper.pid"
+    port = _free_loopback_port()
+    server = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-B",
+        "-c",
+        _server_program(pid_file),
+        "--factory",
+        f"{main_module.__name__}:build_app",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(port),
+        *_LAUNCH_FLAGS,
+        env=_server_environment(),
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    helper_pid: int | None = None
+    extraction: asyncio.Task[httpx.Response] | None = None
+    loop = asyncio.get_running_loop()
+    try:
+        async with httpx.AsyncClient(
+            base_url=f"http://127.0.0.1:{port}", timeout=_BOOT_SECONDS
+        ) as client:
+            await _wait_until_serving(client, settings, server)
+            body = json_body(
+                {"content_type": "application/pdf", "content_base64": "JVBERg==", "max_pages": 1}
+            )
+            headers = signed_headers(
+                settings=settings, method="POST", path=CONTROL_PATH_TOOL_EXTRACT, body=body
+            )
+            extraction = asyncio.create_task(
+                client.post(
+                    CONTROL_PATH_TOOL_EXTRACT,
+                    content=body,
+                    headers={**headers, "Content-Type": "application/json"},
+                )
+            )
+            helper_pid = await _wait_for_pid(pid_file)
+            assert _is_running(helper_pid)
+
+            signalled = loop.time()
+            server.send_signal(signal.SIGTERM)
+            await asyncio.wait_for(server.wait(), SHUTDOWN_GRACE_SECONDS)
+            exited_after = loop.time() - signalled
+            answer = await asyncio.wait_for(extraction, 1)
+
+        assert exited_after < SHUTDOWN_GRACE_SECONDS
+        # uvicorn raises the signal again once it has stopped cleanly.
+        assert server.returncode in {0, -signal.SIGTERM}
+        assert answer.status_code == 502
+        assert answer.json()["error_code"] == codes.WORKER_TOOL_UNAVAILABLE
+        assert not _is_running(helper_pid)
+    finally:
+        if extraction is not None:
+            extraction.cancel()
+            await asyncio.gather(extraction, return_exceptions=True)
+        if server.returncode is None:
+            server.kill()
+            await server.wait()
+        if helper_pid is not None and _is_running(helper_pid):
+            os.kill(helper_pid, signal.SIGKILL)
 '''
 
 settings_test = '''"""Settings validation tests.
@@ -7240,6 +7590,12 @@ def test_playwright_validates_the_checked_address_and_keeps_fixed_egress_flags(
             script_time_ms=1000,
             checked_address=_CHECKED_ADDRESS,
         ),
+        RenderInput(
+            url="https://user:pass@docs.example.invalid/page",
+            wait_ms=0,
+            script_time_ms=1000,
+            checked_address=_CHECKED_ADDRESS,
+        ),
     ]:
         with pytest.raises(ToolInputRejectedError):
             _render(bad_input)
@@ -7908,6 +8264,34 @@ def test_playwright_refuses_a_final_url_that_gains_or_loses_an_empty_marker(
         _render(
             RenderInput(
                 url=request_url,
+                wait_ms=0,
+                script_time_ms=1000,
+                checked_address=_CHECKED_ADDRESS,
+            )
+        )
+
+
+@pytest.mark.parametrize(
+    "final_url",
+    [
+        "https://user:pass@docs.example.invalid/page",
+        "https://other:pass@docs.example.invalid/page",
+        "https://@docs.example.invalid/page",
+    ],
+)
+def test_playwright_refuses_a_final_url_that_carries_userinfo(
+    monkeypatch: pytest.MonkeyPatch,
+    final_url: str,
+) -> None:
+    """A final URL that gained userinfo never equals the checked URL, which carries none."""
+    page_cdp = _FakeCdpSession()
+    page = _FakePage(final_url=final_url, browser_cdp=_FakeCdpSession(), page_cdp=page_cdp)
+    _install(monkeypatch, _chromium_for(page, page_cdp))
+
+    with pytest.raises(ToolRefusedError):
+        _render(
+            RenderInput(
+                url="https://docs.example.invalid/page",
                 wait_ms=0,
                 script_time_ms=1000,
                 checked_address=_CHECKED_ADDRESS,
@@ -9800,10 +10184,12 @@ async def test_a_cancelled_extraction_kills_and_reaps_its_helper_before_it_ends(
     """A cancellation reaches the caller only once the hung helper was killed and has exited.
 
     The second cancellation lands while the killed helper is reaped, after what it left on its
-    stdout was drained; it is held until the helper exits too.
+    stdout was drained; it is held until the helper exits too, and the ended helper is untracked
+    even though that held cancellation is what ends the call.
     """
     spawn = _GatedSpawn(monkeypatch)
-    extraction = asyncio.create_task(DoclingExtractor().extract(_DOCUMENT))
+    extractor = DoclingExtractor()
+    extraction = asyncio.create_task(extractor.extract(_DOCUMENT))
     await asyncio.wait_for(spawn.started.wait(), _PROMPT_SECONDS)
 
     extraction.cancel()
@@ -9821,6 +10207,7 @@ async def test_a_cancelled_extraction_kills_and_reaps_its_helper_before_it_ends(
     assert done == {extraction}
     assert extraction.cancelled()
     assert spawn.helper.returncode is not None
+    assert extractor._helpers == set()
 
 
 async def test_close_ends_an_in_flight_conversion_and_refuses_later_ones(
@@ -10086,6 +10473,9 @@ async def test_signed_render_accepts_checked_address(
         "https://docs.example.invalid/pa\u200dge",
         "https://docs.example.invalid/page?q=\u200c",
         "https://us\u200der@docs.example.invalid/page",
+        "https://user:pass@docs.example.invalid/page",
+        "https://user@docs.example.invalid/page",
+        "https://@docs.example.invalid/page",
     ],
 )
 async def test_signed_render_rejects_whitespace_url(
@@ -10095,7 +10485,8 @@ async def test_signed_render_rejects_whitespace_url(
 ) -> None:
     """Render URLs with whitespace, control chars, malformed IPv6 or bad ports return 422.
 
-    So do a format character other than IDNA's two joiners, and a joiner outside the hostname.
+    So do a format character other than IDNA's two joiners, a joiner outside the hostname, and
+    userinfo, which no render URL carries.
     """
     renderer = _RecordingRenderer()
     tools = ToolService(renderer=renderer, extractor=_RecordingExtractor(), ocr=_RecordingOcr())

@@ -81,7 +81,7 @@ private_methods = "a `_`-prefixed helper only when two use cases share a step; `
 async_rule = "every use case is `async def`, including the reads, and returns an application model or None, so a later network-backed implementation does not change the signature"
 return_types = "application models and `None` only; never a tuple, never a bool flag, never a dict"
 arguments = "keyword-only NewTypes and scalars; a port never accepts a pydantic model"
-errors = "raise the layer's typed errors (SessionNotFoundError, SessionLimitReachedError, PortError); never a bare Exception and never a provider exception. Any failure after a leg attached marks the session failed, frees its slot, starts the failed delivery once at that transition and releases every attached leg before the failure is re-raised or answered (L-126(3)). A retried start after a terminal session, and a start that loses a race with a stop, answer the remembered terminal view instead of raising (L-127(1)(2))."
+errors = "raise the layer's typed errors (SessionNotFoundError, SessionLimitReachedError, PortError); never a bare Exception and never a provider exception. Any failure after a leg attached marks the session failed, starts the failed delivery once at that transition and releases every attached leg before the failure is re-raised or answered; its slot frees once those legs are released (L-126(3)). A retried start after a terminal session, and a start that loses a race with a stop, answer the remembered terminal view instead of raising (L-127(1)(2))."
 ports = "a port is a typing.Protocol with no implementation; its I/O methods are `async def` and its methods that answer at once with no I/O are plain `def` (ClockPort.now_ms, ControlCallVerifierPort.verify, and SpeechPort.segments, which returns the leg's AsyncIterator), so the service awaits the former and calls the latter directly; the protocol lives in application/ports and the only implementations live in infrastructure"
 clock = "time comes from ClockPort (`now_ms() -> int`), never from time.time(), so a test freezes it"
 lifecycle = "start emits opened with status LIVE, stop emits closed with status CLOSED, the provider's explicit close also emits closed with status CLOSED, and a failure emits failed with status FAILED through BackendEventPort.session_lifecycle. A start and a stop each wait for their opened or closed/failed delivery only up to LIFECYCLE_ANSWER_WAIT_SECONDS, [confirm] (L-134), then answer the session's real view while the tracked delivery continues in the background; the backend's control-call timeout is longer than that bound for both answers. Every transcript-segment and lifecycle body carries the backend call_id and the worker session_id, so the backend can link an early event or segment that arrives before the start answer (L-130(3), L-131(1)). Each event is emitted once. A lifecycle webhook that exhausts its retries is logged and dropped by _emit_lifecycle and never fails the start or the stop (L-126(4), L-133(1))."
@@ -335,6 +335,9 @@ class MediaSessionService:
         # evicted terminal session still has its MediaSession here for shutdown (L-127(4)).
         self._media_attached: dict[MediaSessionId, MediaSession] = {}
         self._speech_started: dict[MediaSessionId, MediaSession] = {}
+        # Each session whose start is still opening its legs: it holds capacity until that start
+        # has released or failed whatever it attached, even after a stop made it terminal.
+        self._opening: set[MediaSessionId] = set()
         # The one release in flight for each tracked leg: a stop racing shutdown awaits the same
         # task, so no leg is ever released twice. An entry leaves only when its own task ends, so a
         # release still running after one shutdown is joined, never doubled, by the next (L-127(4)).
@@ -619,8 +622,14 @@ class MediaSessionService:
         stream_url: str,
         now_ms: int,
     ) -> MediaSession:
-        """Attaches media then speech, releasing late legs on stop race or failure."""
+        """Attaches media then speech, releasing late legs on stop race or failure.
+
+        The session holds an admission slot from before its attach until this start has released
+        or failed what it attached, so a stop that makes it terminal mid-attach frees no slot that
+        a late attach would then overfill.
+        """
         media_session_id = session.media_session_id
+        self._opening.add(media_session_id)
         try:
             await self._transport.attach(session_id=media_session_id, stream_url=stream_url)
             self._media_attached[media_session_id] = session
@@ -642,11 +651,15 @@ class MediaSessionService:
             if terminal is not None:
                 # L-127(2): a stop won (and may have evicted) the race; answer its terminal view.
                 return terminal
-            # L-126(3): release every attached leg, mark FAILED, free the slot and emit failed.
+            # L-126(3): release every attached leg, mark FAILED and emit failed; the slot frees
+            # once no leg is left unreleased.
             await self._fail_session(session)
             raise
         else:
             return live
+        finally:
+            # Only now, with every late leg released or failed, does the start stop holding.
+            self._opening.discard(media_session_id)
 
     async def _release_if_terminal(self, session: MediaSession) -> MediaSession | None:
         """Detaches late legs and returns the terminal view when a stop won the race (L-127(2))."""
@@ -659,16 +672,19 @@ class MediaSessionService:
         return terminal
 
     def _held_count(self) -> int:
-        """Counts the sessions holding capacity: each live one and each with an unreleased leg.
+        """Counts the sessions holding capacity: live, still opening, or with an unreleased leg.
 
         A leg whose release failed stays tracked, its session included after registry eviction,
         until a release succeeds (L-126(3), L-127(4)); counting it keeps failed releases from
-        piling up past the session limit while new sessions start.
+        piling up past the session limit while new sessions start. A session whose start is still
+        attaching counts too, even once a stop made it terminal, because that attach may yet open
+        a leg whose release then fails.
 
         Returns:
             The number of distinct sessions the admission check counts against the limit.
         """
         held = {session.media_session_id for session in self._registry.non_terminal()}
+        held.update(self._opening)
         held.update(self._media_attached)
         held.update(self._speech_started)
         return len(held)
@@ -1282,8 +1298,8 @@ check = """
 ✅ start emits opened, a stop or the provider's explicit close emits closed, a failure emits failed, through the keyword-only BackendEventPort?
 ✅ A repeated stop returns the remembered terminal view (closed or failed), a stop of STOPPING returns its view, and a stop of STARTING fails it (L-126(2))?
 ✅ A retried start after a terminal session returns that terminal view and opens no second leg (L-127(1))?
-✅ Any failure after a leg attached marks FAILED, frees the slot, starts the failed delivery once at that transition (so a stalled release never suppresses it) and releases every attached leg (L-126(3))?
-✅ Admission counts every live session plus every session still holding an unreleased leg (evicted ones included), so failed releases hold capacity until a release succeeds and never pile up past the session limit?
+✅ Any failure after a leg attached marks FAILED, frees the slot once its legs are released, starts the failed delivery once at that transition (so a stalled release never suppresses it) and releases every attached leg (L-126(3))?
+✅ Admission counts every live session, every session whose start is still attaching (one a stop already made terminal included) and every session still holding an unreleased leg (evicted ones included), so neither a pending attach nor a failed release frees capacity before its leg is released and none pile up past the session limit?
 ✅ A leg is untracked only after its release succeeds, each leg has one release in flight that concurrent callers await, shutdown starts every tracked leg's release as it cancels the relays so a stalled speech stop (a provider close's included) never blocks a media detach, marks every session FAILED and starts failed before its first await, one SHUTDOWN_GRACE_SECONDS deadline bounds the releases, the relay joins, each leg's own retry and the deliveries, what still runs once SHUTDOWN_CANCEL_SHARE of it is left is cancelled and each wait still made from the deadline on aborted, every outcome is read, a stop whose shared release shutdown cancels answers its terminal view without a second release, a second shutdown joins a leg's task still running instead of starting another, so overlapping shutdowns never detach a leg a third time, and shutdown releases an evicted leg from the tracked session without re-reading the registry (L-127(4))?
 ✅ A start that raises after a stop won answers the terminal view instead of the exception (L-127(2))?
 ✅ A start or stop answer waits only up to LIFECYCLE_ANSWER_WAIT_SECONDS for its lifecycle delivery, answers the session's real view and leaves a slower delivery tracked for shutdown (L-134)?

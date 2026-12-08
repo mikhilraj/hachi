@@ -52,7 +52,7 @@ wiring = "the real path builds build_http_client(settings), then TelephonyMediaT
 handlers = "one handler per error family, defined in this module; ControlBodyTooLargeError -> 413 WORKER_REQUEST_TOO_LARGE, ControlAuthenticationError -> 401 WORKER_CONTROL_UNAUTHENTICATED, ProtocolMismatchError -> 503 WORKER_PROTOCOL_MISMATCH and the five Tool*Error handlers (422/413/502/504/502) are registered explicitly, the specific Port* handlers come first, then the PortError -> 502 fallback with the exception's own port code, before the generic SigningError and WorkerError handlers"
 state = "app.state.session_service, app.state.tool_service and app.state.control_verifier are the wired application surfaces the dependency providers read"
 surface = "FastAPI(..., openapi_url=None, docs_url=None, redoc_url=None, redirect_slashes=False): the app registers the six signed contract routes and nothing else, so no unsigned /openapi.json, /docs, /docs/oauth2-redirect or /redoc route exists, and a contract path with a slash added or removed answers 404 rather than an unsigned 307 redirect"
-shutdown = "the app lifespan yields inside try/finally, so an exit that raises runs the same cleanup as a normal one: it takes one absolute deadline, SHUTDOWN_GRACE_SECONDS from the moment it begins, kills every Docling helper still converting at once through DoclingExtractor.close() (each extraction call then reaps its own helper and answers ToolUnavailableError, so no conversion outlives the grace), stops every non-terminal session through the service by it (FAILED and failed best-effort at once, then every release, relay and delivery ended by that deadline, L-127(4)), then closes the HttpClient once in an inner finally by the same deadline, so a failed shutdown still closes it and the close never outlasts the grace; a test-supplied service owns no client here but is still shut down"
+shutdown = "the app lifespan yields inside try/finally, so an exit that raises runs the same cleanup as a normal one: it takes one absolute deadline, SHUTDOWN_GRACE_SECONDS from the moment shutdown begins (the server's SIGINT or SIGTERM when one arrived, else the lifespan's exit), kills every Docling helper still converting at once through DoclingExtractor.close() (each extraction call then reaps its own helper and answers ToolUnavailableError, so no conversion outlives the grace), stops every non-terminal session through the service by it (FAILED and failed best-effort at once, then every release, relay and delivery ended by that deadline, L-127(4)), then closes the HttpClient once in an inner finally by the same deadline, so a failed shutdown still closes it and the close never outlasts the grace; a test-supplied service owns no client here but is still shut down. While it serves, the lifespan chains onto the server's own SIGINT and SIGTERM handlers (main thread only, Python-level handlers only, each put back at exit unless replaced since): the signal schedules DoclingExtractor.close() on the loop and records the moment, then runs the server's handler, so a hung conversion never holds the server's request drain (at most 2 s, --timeout-graceful-shutdown 2) and the drain, the session shutdown and the client close all end within SHUTDOWN_GRACE_SECONDS of the signal"
 
 # ============================================================
 # ERRORS
@@ -70,9 +70,13 @@ stdlib = [
     "import asyncio",
     "import logging",
     "import re",
+    "import signal",
+    "import threading",
     "import time",
-    "from collections.abc import AsyncIterator",
+    "import types",
+    "from collections.abc import AsyncIterator, Callable",
     "from contextlib import asynccontextmanager",
+    "from typing import Final",
 ]
 third_party = [
     "from fastapi import FastAPI, Request, status",
@@ -151,9 +155,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import signal
+import threading
 import time
-from collections.abc import AsyncIterator
+import types
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from typing import Final
 
 from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
@@ -209,6 +217,9 @@ from {worker_package}.infrastructure.telephony.media_transport import (
 )
 from {worker_package}.observability.logging_setup import configure_logging, log_event
 
+# The signals the ASGI server stops on; the lifespan chains onto its handler for each.
+_SHUTDOWN_SIGNALS: Final = (signal.SIGINT, signal.SIGTERM)
+
 
 class SystemClock:
     """The wall clock the app factory wires into the session service."""
@@ -220,6 +231,46 @@ class SystemClock:
             The current time in epoch milliseconds.
         """
         return int(time.time() * 1000)
+
+
+def _chain_shutdown_signals(on_signal: Callable[[], None]) -> Callable[[], None]:
+    """Schedules on_signal on the event loop whenever the server's SIGINT or SIGTERM handler runs.
+
+    The server drains open requests before the lifespan's shutdown begins, so a hung conversion
+    would hold that drain; chained onto the server's own handler, the worker starts ending such
+    work the moment the signal lands, and the server's handler still runs as before. Only the main
+    thread can set a handler, so an app served from another thread chains nothing, and a signal
+    whose handler is not a Python callable (the default or ignored disposition) is left alone.
+
+    Args:
+        on_signal: The step to run on the loop; it must not block.
+
+    Returns:
+        A step that puts back each handler this call replaced and still holds.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        return lambda: None
+    loop = asyncio.get_running_loop()
+    replaced: dict[int, Callable[[int, types.FrameType | None], object]] = {}
+
+    def handle(signum: int, frame: types.FrameType | None) -> None:
+        try:
+            loop.call_soon_threadsafe(on_signal)
+        finally:
+            replaced[signum](signum, frame)
+
+    for signum in _SHUTDOWN_SIGNALS:
+        previous = signal.getsignal(signum)
+        if callable(previous):
+            replaced[signum] = previous
+            signal.signal(signum, handle)
+
+    def restore() -> None:
+        for signum, previous in replaced.items():
+            if signal.getsignal(signum) is handle:
+                signal.signal(signum, previous)
+
+    return restore
 
 
 def _error_body(code: str, message: str) -> dict[str, str]:
@@ -709,10 +760,25 @@ def create_app(
         # in its own finally, so a failed shutdown never leaks the client either. One absolute
         # deadline bounds both, so the client's close never outlasts the shutdown grace. Each
         # Docling helper still converting is killed first, at once, so none outlives the grace.
+        # The server's stop signal begins shutdown: it kills those helpers before the server's
+        # request drain and starts the grace, so the drain and this cleanup share one deadline.
+        loop = asyncio.get_running_loop()
+        signalled_at: float | None = None
+
+        def begin_shutdown() -> None:
+            nonlocal signalled_at
+            if signalled_at is None:
+                signalled_at = loop.time()
+            if extractor is not None:
+                extractor.close()
+
+        restore_signals = _chain_shutdown_signals(begin_shutdown)
         try:
             yield
         finally:
-            deadline = asyncio.get_running_loop().time() + SHUTDOWN_GRACE_SECONDS
+            restore_signals()
+            began = loop.time() if signalled_at is None else signalled_at
+            deadline = began + SHUTDOWN_GRACE_SECONDS
             if extractor is not None:
                 extractor.close()
             try:
@@ -782,7 +848,8 @@ check = """
 ✅ ProtocolMismatchError is registered and answers 503, and CorrelationIdInvalidError answers 422 before any session work?
 ✅ Every reachable error family has one handler and logs one allow-listed line; no route builds a status or a JSONResponse?
 ✅ The handlers live in main.py, and no api/handlers module exists in folder-structures or the templates?
-✅ The real path builds one HttpClient and passes it to every adapter; the lifespan yields inside try/finally, so even an exit that raises kills every in-flight Docling helper, stops every non-terminal session and then closes the owner once, both by one absolute deadline SHUTDOWN_GRACE_SECONDS after it begins (L-127(4))?
+✅ The real path builds one HttpClient and passes it to every adapter; the lifespan yields inside try/finally, so even an exit that raises kills every in-flight Docling helper, stops every non-terminal session and then closes the owner once, both by one absolute deadline SHUTDOWN_GRACE_SECONDS after shutdown begins (L-127(4))?
+✅ A SIGINT or SIGTERM to the server kills every Docling helper at once through the lifespan's chained handler, the server's own handler still runs, and the grace is counted from the signal, so a hung extraction neither holds the 2 s request drain nor stretches the exit past SHUTDOWN_GRACE_SECONDS?
 ✅ ControlBodyTooLargeError answers 413 WORKER_REQUEST_TOO_LARGE before any parse or signature check?
 ✅ A test-supplied MediaSessionService skips adapter construction, so route tests use fakes?
 ✅ build_app() is the uvicorn --factory entry point, so no Settings is built at import time?

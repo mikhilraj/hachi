@@ -32,7 +32,7 @@ client), eval/exec, and any provider or model word.
 
 [allowed]
 control_api = "the ASGI control-API framework (FastAPI + Starlette) — owned by src/{worker_package}/api/routes/ and src/{worker_package}/api/dependencies.py (api/schemas/ imports only pydantic); imported in main.py for the app factory only"
-server = "the ASGI server (uvicorn) — imported by no module: the launch command `uvicorn --factory {worker_package}.main:build_app --no-access-log` (build/tooling.toml) loads the factory src/{worker_package}/main.py provides, and src/{worker_package}/observability/logging_setup.py names only its logger names, to route their records through the one JSON formatter"
+server = "the ASGI server (uvicorn) — imported by no module: the launch command `uvicorn --factory {worker_package}.main:build_app --no-access-log --timeout-graceful-shutdown 2` (build/tooling.toml) loads the factory src/{worker_package}/main.py provides, and src/{worker_package}/observability/logging_setup.py names only its logger names, to route their records through the one JSON formatter"
 http_client = "the one HTTP client (httpx) — owned by src/{worker_package}/infrastructure/http/http_client.py; every outbound request (speech, telephony, backend webhooks) goes through that owner"
 async_streams = "the async stream primitives (anyio) — owned by src/{worker_package}/infrastructure/http/http_client.py, which translates its ClosedResourceError to PortUnavailableError whenever a stream closes under an in-flight attempt, during shutdown or not"
 idna = "the IDNA library (idna), which httpx already depends on — owned by src/{worker_package}/infrastructure/browser/playwright_renderer.py, the only module that imports it: its uts46_remap is the UTS 46 mapping table the render adapter writes a checked host with, nontransitional and without STD3 rules, exactly as WHATWG and the browser write it; the standard library's encodings.idna is IDNA 2003 and does not"
@@ -117,7 +117,8 @@ check = """
 ✅ infrastructure/telephony/ is the only package that may import the media-pipeline library; the
   worked adapter reaches the telephony provider over HTTP through the one HTTP owner and imports none
 ✅ main.py imports the ASGI framework to build the app; no module imports the server: the launch
-  command `uvicorn --factory {worker_package}.main:build_app --no-access-log` loads the factory
+  command `uvicorn --factory {worker_package}.main:build_app --no-access-log
+  --timeout-graceful-shutdown 2` loads the factory
 ✅ the AsyncClient uses httpx.AsyncHTTPTransport and the owner writes the bounded retry with backoff and jitter
 ✅ post_bytes(url_or_path, *, headers, content, timeout=None) is the one call shape; a None
   timeout keeps HTTP_TIMEOUT_SECONDS through httpx.USE_CLIENT_DEFAULT and never disables it
@@ -259,6 +260,29 @@ class _AttemptStreams:
             await stream.aclose()
 
 
+def _has_closed_resource_cause(error: BaseException) -> bool:
+    """Tells whether a stream closed under the attempt is anywhere in an error's chain.
+
+    httpcore turns anyio's ClosedResourceError into its own ReadError or WriteError, its pool
+    re-raises that `from None`, which leaves the closure only in __context__, and httpx raises
+    httpx.ReadError or httpx.WriteError from it. Both __cause__ and __context__ are followed, each
+    error once, so a chain that loops back on itself still ends.
+    """
+    pending: list[BaseException] = [error]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, anyio.ClosedResourceError):
+            return True
+        pending.extend(
+            link for link in (current.__cause__, current.__context__) if link is not None
+        )
+    return False
+
+
 def _raise_exhausted(
     last_status_error: httpx.HTTPStatusError | None,
     last_transport_error: httpx.TransportError | None,
@@ -341,9 +365,10 @@ class HttpClient:
         caller ever holds more than that of one answer. An attempt cancelled before its answer
         arrives, in a TLS negotiation say, closes the network streams it opened before the
         cancellation goes on, so no socket of a connection cut off there is left open (L-127(4)).
-        A stream closed under an attempt (anyio's ClosedResourceError) becomes PortUnavailableError
-        at once, without a retry, whether or not shutdown began, so no anyio type escapes the port;
-        a transport failure observed while the client is closing does too.
+        A stream closed under an attempt (anyio's ClosedResourceError, raised as is or wrapped by
+        httpcore and httpx as a read or write error) becomes PortUnavailableError at once, without
+        a retry or a backoff, whether or not shutdown began, so no anyio type escapes the port; a
+        transport failure observed while the client is closing does too.
 
         Args:
             url_or_path: An absolute URL or a path relative to the configured backend base URL.
@@ -385,7 +410,7 @@ class HttpClient:
                 # A stream closed under the attempt is unreachable, shutdown or not.
                 raise PortUnavailableError() from error
             except httpx.TransportError as error:
-                self._raise_if_closing(error)
+                self._raise_if_unavailable(error)
                 last_transport_error = error
                 last_status_error = None
             except (httpx.DecodingError, httpx.InvalidURL) as error:
@@ -402,9 +427,20 @@ class HttpClient:
                 await self._backoff(attempt)
         _raise_exhausted(last_status_error, last_transport_error)
 
-    def _raise_if_closing(self, error: Exception) -> None:
-        """Translates a transport or stream closure met after shutdown begins."""
-        if self._closing:
+    def _raise_if_unavailable(self, error: httpx.TransportError) -> None:
+        """Ends the retries for a transport failure that no later attempt can mend.
+
+        That is a stream closed under the attempt, which the production transport raises as
+        httpx.ReadError or httpx.WriteError with the closure in its chain, and any transport
+        failure met once shutdown began.
+
+        Args:
+            error: The transport failure the attempt ended with.
+
+        Raises:
+            PortUnavailableError: The client is closing, or a closed stream caused the failure.
+        """
+        if self._closing or _has_closed_resource_cause(error):
             raise PortUnavailableError() from error
 
     def _begin_attempt(self) -> _AttemptStreams:

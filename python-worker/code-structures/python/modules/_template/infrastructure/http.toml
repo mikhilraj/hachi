@@ -64,7 +64,7 @@ factory = "build_http_client(settings: Settings) -> HttpClient returns HttpClien
 retries = "post_bytes retries a 5xx, a 429, a timeout and a transport failure at most MAX_ATTEMPTS times with bounded exponential backoff and jitter, capped at MAX_BACKOFF_SECONDS; every other 4xx is refused at once and is not retried"
 timeout = "every request carries a timeout: None keeps the client's HTTP_TIMEOUT_SECONDS through httpx.USE_CLIENT_DEFAULT, never an unbounded request"
 region = "follow_redirects is false, because a redirect could leave the in-region host"
-mapping = "a timeout becomes PortTimeoutError, a refusal PortRejectedError and an unreachable peer PortUnavailableError; a stream closed under an attempt (anyio.ClosedResourceError) is PortUnavailableError without a retry, during shutdown or not, so neither an httpx nor an anyio type escapes the port; no adapter catches httpx to build its own error"
+mapping = "a timeout becomes PortTimeoutError, a refusal PortRejectedError and an unreachable peer PortUnavailableError; a stream closed under an attempt (anyio.ClosedResourceError, raised as is or found in the __cause__/__context__ chain of the httpx.ReadError or httpx.WriteError httpcore wraps it in) is PortUnavailableError without a retry or a backoff, during shutdown or not, so neither an httpx nor an anyio type escapes the port; no adapter catches httpx to build its own error"
 bounded_answer = "every request asks for Accept-Encoding: identity and every answer is read through client.stream(...) and is never decompressed: an answer in another content encoding is refused before its body is read, so aiter_bytes yields each chunk as it arrived, and each chunk is checked against the room left before it is kept, so an answer past HTTP_MAX_RESPONSE_BYTES is refused with PortRejectedError, without a retry, and no caller holds more of an answer than that bound (a transcript batch included)"
 
 # ============================================================
@@ -212,6 +212,29 @@ class _AttemptStreams:
             await stream.aclose()
 
 
+def _has_closed_resource_cause(error: BaseException) -> bool:
+    """Tells whether a stream closed under the attempt is anywhere in an error's chain.
+
+    httpcore turns anyio's ClosedResourceError into its own ReadError or WriteError, its pool
+    re-raises that `from None`, which leaves the closure only in __context__, and httpx raises
+    httpx.ReadError or httpx.WriteError from it. Both __cause__ and __context__ are followed, each
+    error once, so a chain that loops back on itself still ends.
+    """
+    pending: list[BaseException] = [error]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, anyio.ClosedResourceError):
+            return True
+        pending.extend(
+            link for link in (current.__cause__, current.__context__) if link is not None
+        )
+    return False
+
+
 def _raise_exhausted(
     last_status_error: httpx.HTTPStatusError | None,
     last_transport_error: httpx.TransportError | None,
@@ -294,9 +317,10 @@ class HttpClient:
         caller ever holds more than that of one answer. An attempt cancelled before its answer
         arrives, in a TLS negotiation say, closes the network streams it opened before the
         cancellation goes on, so no socket of a connection cut off there is left open (L-127(4)).
-        A stream closed under an attempt (anyio's ClosedResourceError) becomes PortUnavailableError
-        at once, without a retry, whether or not shutdown began, so no anyio type escapes the port;
-        a transport failure observed while the client is closing does too.
+        A stream closed under an attempt (anyio's ClosedResourceError, raised as is or wrapped by
+        httpcore and httpx as a read or write error) becomes PortUnavailableError at once, without
+        a retry or a backoff, whether or not shutdown began, so no anyio type escapes the port; a
+        transport failure observed while the client is closing does too.
 
         Args:
             url_or_path: An absolute URL or a path relative to the configured backend base URL.
@@ -338,7 +362,7 @@ class HttpClient:
                 # A stream closed under the attempt is unreachable, shutdown or not.
                 raise PortUnavailableError() from error
             except httpx.TransportError as error:
-                self._raise_if_closing(error)
+                self._raise_if_unavailable(error)
                 last_transport_error = error
                 last_status_error = None
             except (httpx.DecodingError, httpx.InvalidURL) as error:
@@ -355,9 +379,20 @@ class HttpClient:
                 await self._backoff(attempt)
         _raise_exhausted(last_status_error, last_transport_error)
 
-    def _raise_if_closing(self, error: Exception) -> None:
-        """Translates a transport or stream closure met after shutdown begins."""
-        if self._closing:
+    def _raise_if_unavailable(self, error: httpx.TransportError) -> None:
+        """Ends the retries for a transport failure that no later attempt can mend.
+
+        That is a stream closed under the attempt, which the production transport raises as
+        httpx.ReadError or httpx.WriteError with the closure in its chain, and any transport
+        failure met once shutdown began.
+
+        Args:
+            error: The transport failure the attempt ended with.
+
+        Raises:
+            PortUnavailableError: The client is closing, or a closed stream caused the failure.
+        """
+        if self._closing or _has_closed_resource_cause(error):
             raise PortUnavailableError() from error
 
     def _begin_attempt(self) -> _AttemptStreams:

@@ -964,11 +964,13 @@ def _decode_base64(content_base64: str) -> bytes:
 
 
 def _validate_render_url(url: str) -> None:
-    """Refuses any render URL outside http/https, with malformed IPv6/port or without a host.
+    """Refuses any render URL outside http/https, with malformed IPv6/port, userinfo or no host.
 
     Whitespace and every other character str.isprintable refuses are refused anywhere in the URL,
     save IDNA's two joiners inside the hostname: there the renderer holds each to the ContextJ
-    rule at its own position, so a valid Unicode host renders as its Punycode form does.
+    rule at its own position, so a valid Unicode host renders as its Punycode form does. A URL
+    whose authority holds an @ carries userinfo: a credential has no place in a render URL, where
+    it could reach a log, and the final-URL check compares no userinfo.
     """
     if any(char.isspace() or not (char.isprintable() or char in _HOST_JOINERS) for char in url):
         raise ToolInputRejectedError()
@@ -977,7 +979,7 @@ def _validate_render_url(url: str) -> None:
         _ = parts.port
     except ValueError as error:
         raise ToolInputRejectedError() from error
-    if parts.scheme not in _ALLOWED_RENDER_SCHEMES or not parts.hostname:
+    if parts.scheme not in _ALLOWED_RENDER_SCHEMES or not parts.hostname or "@" in parts.netloc:
         raise ToolInputRejectedError()
     if sum(char in _HOST_JOINERS for char in url) != sum(
         char in _HOST_JOINERS for char in parts.hostname
@@ -1091,7 +1093,8 @@ class ToolService:
             Bounded RenderedContent with capped title, text and outline.
 
         Raises:
-            ToolInputRejectedError: The URL scheme or time bounds are outside the contract.
+            ToolInputRejectedError: The URL scheme or time bounds are outside the contract, or
+                the URL carries userinfo.
             ToolRefusedError: The renderer answered a final URL past MAX_TOOL_FINAL_URL_CHARS.
         """
         _validate_render_url(url)
@@ -1764,7 +1767,9 @@ def _canonical_url(
     segment and every part is percent-encoded as a browser sends it. The query and the fragment
     keep their ? and # markers, so an absent part and an empty one differ, as they do to a
     browser; network request matching leaves the fragment out, which a browser never sends. A
-    backslash, which a browser reads as a path separator, is refused rather than guessed.
+    backslash, which a browser reads as a path separator, is refused rather than guessed, and so
+    is userinfo (an @ in the authority), which a render URL never carries: a URL with it never
+    matches the checked URL, so a final URL that gained or changed one is refused.
     """
     if "\\" in url:
         return None
@@ -1775,7 +1780,7 @@ def _canonical_url(
         return None
     scheme = parts.scheme.lower()
     host = None if parts.hostname is None else _canonical_host(_url_host(parts.netloc))
-    if scheme not in _ALLOWED_RENDER_SCHEMES or not host:
+    if scheme not in _ALLOWED_RENDER_SCHEMES or not host or "@" in parts.netloc:
         return None
     before_fragment, fragment_marker, _ = url.partition("#")
     query_marker = "?" if "?" in before_fragment else ""
@@ -3595,8 +3600,12 @@ class DoclingExtractor:
             raise ToolTimeoutError() from error
         finally:
             _kill(helper)
-            await _reap(helper)
-            self._helpers.discard(helper)
+            try:
+                await _reap(helper)
+            finally:
+                # A cancellation _reap holds is raised once the helper exited; it is untracked even
+                # then, so a process-wide extractor keeps no ended helper.
+                self._helpers.discard(helper)
         return _extracted(reply)
 
     def close(self) -> None:
