@@ -2866,11 +2866,17 @@ _ORDERED_MARKER: Final[re.Pattern[str]] = re.compile(r"[0-9]{1,9}[.)]")
 # citation, a table cell, attributes or a heading's closing #. Text stays text: at the start of an
 # item and after every line break in it the indentation is dropped and the mark escaped with a
 # backslash, and every inline mark is escaped the same way.
+_ORDINAL: Final[str] = r"[0-9]+|[A-Za-z]|[IVXLCDMivxlcdm]+"
 _TEXT_MARKS: Final[re.Pattern[str]] = re.compile(
     r"(?:\A|(?<=\n))[ \t]*"
     rf"(?:(?P<mark>[{re.escape(string.punctuation)}])"
-    r"|(?P<ordinal>[0-9]+|[A-Za-z]|[IVXLCDMivxlcdm]+)(?P<delimiter>[.)])(?=[ \t\n]|\Z))?"
+    rf"|(?P<ordinal>{_ORDINAL})(?P<delimiter>[.)])(?=[ \t\n]|\Z))?"
     r"|(?P<inline>[\\`*_\[<&~^$@|{#])"
+)
+# An ordinal and its delimiter are written unescaped when more text follows them on their line,
+# so a cut right after the delimiter would leave that line a bare, empty ordered-list marker.
+_BARE_ORDINAL: Final[re.Pattern[str]] = re.compile(
+    rf"(?:\A|(?<=\n))[ \t]*(?:{_ORDINAL})(?P<delimiter>[.)])\Z"
 )
 # A list item's text starts at its first line that is not blank: a list marker followed by two
 # blank lines ends an empty item, which would leave the item's paragraphs outside it.
@@ -3097,13 +3103,24 @@ def _cut(written: str, room: int) -> str:
 
     Every backslash in written text belongs to an escape, so an odd run of them at the end of a
     cut means the last one lost the character it escaped; that backslash is dropped too. The one
-    unescaped & opens the character reference of a task box's gap, kept whole or not at all.
+    unescaped & opens the character reference of a task box's gap, kept whole or not at all. A cut
+    whose last line is left holding only an ordinal and its delimiter, as 1. or a), would open an
+    empty ordered list there, so that delimiter is escaped when the escape still fits the room
+    and dropped when it does not.
     """
     if len(written) <= room:
         return written
     kept = _OPEN_REFERENCE.sub("", written[: max(room, 0)])
     trailing = len(kept) - len(kept.rstrip(_ESCAPE))
-    return kept[:-1] if trailing % 2 else kept
+    if trailing % 2:
+        kept = kept[:-1]
+    bare = _BARE_ORDINAL.search(kept)
+    if bare is None:
+        return kept
+    delimiter = bare.start("delimiter")
+    if len(kept) < room:
+        return kept[:delimiter] + _ESCAPE + kept[delimiter:]
+    return kept[:delimiter]
 
 
 def _fence_for(code: str) -> str:
@@ -3221,6 +3238,8 @@ class DoclingExtractor:
         return await asyncio.to_thread(self._extract_blocking, document)
 
     def _extract_blocking(self, document: DocumentInput) -> ExtractedContent:
+        # A missing Docling raises ImportError, and a native library beneath it that cannot be
+        # loaded raises OSError; either way the runtime is unavailable, never an untyped failure.
         try:
             converter_mod = cast(
                 _DoclingConverterModule,
@@ -3234,7 +3253,7 @@ class DoclingExtractor:
                 _DoclingExceptionsModule,
                 importlib.import_module("docling.exceptions"),
             )
-        except ImportError as error:
+        except (ImportError, OSError) as error:
             raise ToolUnavailableError() from error
         stream_name = _EXTENSION_BY_CONTENT_TYPE.get(document.content_type, "document.bin")
         # Every step that touches Docling, from the stream to the page count, is inside one
@@ -3323,13 +3342,30 @@ async def _exchange(process: asyncio.subprocess.Process, data: bytes) -> bytes:
     return output.result()
 
 
+async def _drop_output_and_wait(process: asyncio.subprocess.Process) -> None:
+    """Reads what the killed child left on stdout and drops it, then waits for the child to exit.
+
+    asyncio reports a child's exit only once each of its pipes has closed, and it stops reading a
+    pipe whose unread output passed its buffer bound, so once the reader stopped (cancelled, or
+    cut off by the timeout) while the child still wrote, a reap that only waited would never end.
+    The output is read to its end in chunks of TESSERACT_MAX_OUTPUT_BYTES, none of it kept. A pipe
+    whose read failed has already closed, so that failure ends the reading, never the wait.
+    """
+    if process.stdout is not None:
+        with contextlib.suppress(OSError):
+            while await process.stdout.read(TESSERACT_MAX_OUTPUT_BYTES):
+                pass
+    await process.wait()
+
+
 async def _reap(process: asyncio.subprocess.Process) -> None:
     """Waits until the killed child is reaped; a cancellation meanwhile waits for it too.
 
-    The wait runs as its own task, and a cancellation that arrives while it runs is held and
-    raised again only once the child has exited, so no caller hears of it before the reap.
+    The reap runs as its own task, which drops what the child left on stdout before it waits, and
+    a cancellation that arrives while it runs is held and raised again only once the child has
+    exited, so no caller hears of it before the reap.
     """
-    reaping = asyncio.create_task(process.wait())
+    reaping = asyncio.create_task(_drop_output_and_wait(process))
     held: asyncio.CancelledError | None = None
     while not reaping.done():
         try:
@@ -3349,8 +3385,9 @@ class TesseractOcr:
 
         The CLI gets the allow-listed child environment only, no {PROJECT}_ key and no
         secret; its stderr is discarded and its stdout is read within TESSERACT_MAX_OUTPUT_BYTES.
-        Past TESSERACT_TIMEOUT_SECONDS, or when the call is cancelled, it is killed and reaped
-        before the timeout or the cancellation reaches the caller.
+        Past TESSERACT_TIMEOUT_SECONDS, or when the call is cancelled, it is killed and reaped,
+        what it left on stdout read and dropped, before the timeout or the cancellation reaches
+        the caller.
 
         Args:
             image: The typed image bytes.
@@ -3415,8 +3452,8 @@ check = """
 ✅ Chromium's own browser_ui targets are ignored; every other secondary target is closed and refused
 ✅ a missing runtime, browser, proxy socket or OCR CLI that cannot start (any OSError) is ToolUnavailableError, a timeout ToolTimeoutError, a refusal ToolRefusedError
 ✅ every Docling step, from the stream to the page count, is inside one typed boundary, a lookup failure included
-✅ the Markdown is written item by item and stops at MAX_TOOL_TEXT_CHARS: a text item is told by its label before its text is read, a numbered list item keeps its marker and indents its later lines to it, a list item's text starts at its first line that is not blank and a task box ([ ], [x] or [X]) opening it stays text, its gap a character reference no cut splits, a title or heading stays one line, code is fenced, a line-leading mark or ordinal (digits, one letter or a Roman numeral before a dot or a parenthesis) and every inline mark are escaped, every written character counts, an item's marks and closing fence are reserved before its text is cut and no cut parts an escape, a cut code item keeps its longest prefix whose own fences fit, no item is read past the cap and each text is cut to the room its marks leave before it is copied; a row with no cell and a table with no row are dropped, and a cell whose text is not a string is ToolRefusedError
-✅ the render and OCR reaps run as their own tasks and hold a cancellation back until the child has exited
+✅ the Markdown is written item by item and stops at MAX_TOOL_TEXT_CHARS: a text item is told by its label before its text is read, a numbered list item keeps its marker and indents its later lines to it, a list item's text starts at its first line that is not blank and a task box ([ ], [x] or [X]) opening it stays text, its gap a character reference no cut splits, a title or heading stays one line, code is fenced, a line-leading mark or ordinal (digits, one letter or a Roman numeral before a dot or a parenthesis) and every inline mark are escaped, every written character counts, an item's marks and closing fence are reserved before its text is cut and no cut parts an escape or leaves a line ending in a bare ordinal and delimiter (that delimiter escaped when the escape fits, else dropped), a cut code item keeps its longest prefix whose own fences fit, no item is read past the cap and each text is cut to the room its marks leave before it is copied; a row with no cell and a table with no row are dropped, and a cell whose text is not a string is ToolRefusedError
+✅ the render and OCR reaps run as their own tasks and hold a cancellation back until the child has exited, and the OCR reap reads and drops what the killed CLI left on stdout before it waits
 ✅ the helper wire escapes a lone surrogate, so it is valid UTF-8, and every public text field writes one as U+FFFD
 ✅ a host is percent-decoded, mapped by idna.uts46_remap (nontransitional, no STD3 rules) and written in punycode; a joiner outside the contexts IDNA's ContextJ rule allows, or a forbidden domain code point refuses it
 ✅ the final URL comparison keeps the ? and # markers, while network request matching ignores the fragment

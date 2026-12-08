@@ -75,7 +75,7 @@ class = "HttpClient holds the base URL, the one httpx.AsyncClient and the retry 
 constructor = "HttpClient(settings: Settings, *, transport: httpx.AsyncBaseTransport | None = None); the transport is the one test seam, because a MockTransport exercises the same retry policy without a socket"
 post = "async def post_bytes(self, url_or_path: str, *, headers: dict[str, str] | Callable[[], dict[str, str]], content: bytes, timeout: float | None = None) -> bytes"
 headers = "a headers factory is rebuilt on every attempt, so a signed webhook carries a fresh timestamp and the same delivery id; a plain dict is sent as given"
-close = "async def aclose(self, *, deadline: float | None = None) -> None closes the process-wide client on shutdown; the lifespan passes the shutdown deadline, past which every network stream the client still owns is closed on its own task, so one slow close never holds up the rest; those closes and the pool's own get one event-loop pass per connection the pool can hold, one still running is then cancelled and gets as many passes again to unwind, and one that has not ended by then is left to end on its own, its outcome read when it does"
+close = "async def aclose(self, *, deadline: float | None = None) -> None closes the process-wide client on shutdown; the lifespan passes the shutdown deadline. The network streams the client owns are held strongly before the pool's close begins, and once that close has ended, failed or reached the deadline, each is closed on its own task, so one slow or failing close never holds up or skips the rest and a connection still opening (in a TLS negotiation say), which the pool never closes, is closed too; those closes and the pool's own get one event-loop pass per connection the pool can hold, one still running is then cancelled and gets as many passes again to unwind, and one that has not ended by then is left to end on its own, its outcome read when it does; an error the pool's close raised is raised again only after those closes"
 streams = "each request attempt passes httpx's trace extension, so the client owns every network stream its requests open (weakly, until the pool drops it); an attempt cancelled before its answer arrives, in a TLS negotiation say, closes the streams it opened itself, because httpcore closes them only on an error and the pool never closes a connection that did not finish opening"
 private = "_absolute joins a path to the configured base URL; _backoff sleeps the bounded exponential delay with jitter"
 
@@ -346,34 +346,39 @@ class HttpClient:
         """Closes the process-wide client on shutdown, by the shutdown deadline when one is given.
 
         The pool closes its connections one after another, so one slow close would hold up every
-        one after it. Once the deadline has passed, every network stream the client still owns
-        is therefore closed on its own task, each close aborting its socket at once. Those closes
-        and the pool's own get one event-loop pass per connection the pool can hold; any still
-        running is then cancelled and gets as many passes again to unwind, and one that has not
-        ended by then is left to end on its own, its outcome read when it does, so the close never
-        waits past those passes (L-127(4)).
+        one after it and one failing close would skip them, and it never closes a connection that
+        is still opening, in a TLS negotiation say. The network streams the client owns are
+        therefore held strongly before the pool's close begins, and once that close has ended or
+        the deadline has passed, each is closed on its own task, each close aborting its socket at
+        once (closing a stream already closed does nothing). Those closes and the pool's own get
+        one event-loop pass per connection the pool can hold; any still running is then cancelled
+        and gets as many passes again to unwind, and one that has not ended by then is left to end
+        on its own, its outcome read when it does, so the close never waits past those passes
+        (L-127(4)).
 
         Args:
             deadline: The absolute event-loop time the lifespan shuts down by, or None to wait.
 
         Raises:
-            Exception: Whatever the client's own close raised by then, unchanged.
+            Exception: Whatever the client's own close raised by then, unchanged, once every owned
+                stream's close has had its passes.
         """
         if deadline is None:
             await self._client.aclose()
             return
+        # Held before the pool drops its connections, so no stream it has not closed yet leaves
+        # the weak set, its socket still open, before its own close below.
+        owned = list(self._owned_streams)
         closing = asyncio.ensure_future(self._client.aclose())
         remaining = deadline - asyncio.get_running_loop().time()
         await asyncio.wait({closing}, timeout=max(0.0, remaining))
-        if not closing.done():
-            owned = [asyncio.ensure_future(stream.aclose()) for stream in list(self._owned_streams)]
-            closes = [closing, *owned]
-            await _join_for_passes(closes)
-            for close in closes:
-                close.cancel()
-            await _join_for_passes(closes)
-            for close in closes:
-                self._keep_until_done(close)
+        closes = [closing, *(asyncio.ensure_future(stream.aclose()) for stream in owned)]
+        await _join_for_passes(closes)
+        for close in closes:
+            close.cancel()
+        await _join_for_passes(closes)
+        for close in closes:
+            self._keep_until_done(close)
         error = None if not closing.done() or closing.cancelled() else closing.exception()
         if error is not None:
             raise error
@@ -421,7 +426,7 @@ check = """
 ✅ Is every answer asked for unencoded, never decompressed, and refused with PortRejectedError before a chunk would pass HTTP_MAX_RESPONSE_BYTES?
 ✅ Does a read that is cancelled (shutdown aborts one at its deadline) close the answer's network stream before the cancellation goes on (L-127(4))?
 ✅ Does an attempt cancelled before its answer arrives, in a TLS negotiation say, close the network streams it opened before the cancellation goes on (L-127(4))?
-✅ Does aclose(deadline=...) end by the shutdown deadline the lifespan passes, closing each stream it still owns on its own task past it and joining for at most one event-loop pass per connection the pool can hold (L-127(4))?
+✅ Does aclose(deadline=...) end by the shutdown deadline the lifespan passes, hold every stream it owns before the pool's close begins, close each on its own task once that close has ended, failed or reached the deadline, join for at most one event-loop pass per connection the pool can hold, and raise the pool's own error only after those closes (L-127(4))?
 ❌ import httpx in a speech, telephony or webhook adapter
 ❌ httpx.AsyncClient() with no timeout, no owner and no retry policy
 """

@@ -1493,6 +1493,94 @@ async def test_shutdown_right_after_start_leaves_no_speech_producer_running() ->
     assert registry.get(session_id=session.media_session_id).state is MediaSessionState.FAILED
 
 
+class _HeldStreamSpeech(FakeSpeech):
+    """A speech double whose stream, once its segments are out, swallows every cancellation.
+
+    It stays open until the test releases it, as a provider read that never honours a
+    cancellation would.
+    """
+
+    def __init__(self, segments: list[TranscriptSegment]) -> None:
+        super().__init__(segments=segments)
+        self.held = asyncio.Event()
+        self.release = asyncio.Event()
+        self.cancellations = 0
+        self._scripted = segments
+
+    async def segments(self, session: MediaSession) -> AsyncIterator[TranscriptSegment]:
+        """Yields the scripted segments, then holds the stream through every cancellation.
+
+        Args:
+            session: The live media session whose transcript is read.
+
+        Yields:
+            One scripted segment at a time, in step-index order.
+        """
+        for segment in self._scripted:
+            yield segment
+        self.held.set()
+        while not self.release.is_set():
+            try:
+                await self.release.wait()
+            except asyncio.CancelledError:
+                self.cancellations += 1
+
+
+async def test_a_relay_that_outlasts_shutdown_keeps_no_transcript_text_once_it_ends(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """L-111: a relay and producer still running when shutdown returns leave no segment behind.
+
+    The first segment's post waits while the stream yields two more, so they sit queued, and then
+    the stream swallows every cancellation: the producer outlasts shutdown's aborts, and so does
+    the relay's join of it, which ends cancelled only once the stream is released, after shutdown
+    has returned. Once both tasks have ended, the session keeps no relay tracking and its queue no
+    segment. The wait_for calls are the test's watchdogs.
+    """
+    monkeypatch.setattr(media_session_service, "SHUTDOWN_GRACE_SECONDS", 0.05)
+    segments = [
+        TranscriptSegment(step_index=index, text="invented text", is_final=True)
+        for index in range(3)
+    ]
+    speech = _HeldStreamSpeech(segments)
+    sink = RecordingTranscriptSink()
+    sink.segment_gate = asyncio.Event()
+    service = _service(
+        transport=FakeMediaTransport(),
+        speech=speech,
+        sink=sink,
+        registry=SessionRegistry(),
+        clock=FrozenClock(),
+    )
+    session = await _start(service)
+    session_id = session.media_session_id
+    queue = service._relay_queues[session_id]
+    relay = service._relay_tasks[session_id]
+    producer = service._relay_producers[session_id]
+
+    try:
+        await asyncio.wait_for(sink.segment_started.wait(), 1)
+        await asyncio.wait_for(speech.held.wait(), 1)
+        queued = queue.qsize()
+        await asyncio.wait_for(service.shutdown(), 1)
+        survived = not producer.done()
+    finally:
+        speech.release.set()
+    await asyncio.wait_for(asyncio.gather(producer, relay, return_exceptions=True), 1)
+    await asyncio.sleep(0)
+
+    assert queued == 2
+    assert survived
+    assert speech.cancellations > 1
+    assert relay.done()
+    assert queue.empty()
+    assert service._relay_queues == {}
+    assert service._relay_tasks == {}
+    assert service._relay_producers == {}
+    assert service._relay_stop_events == {}
+    assert service._relay_in_flight == set()
+
+
 async def test_shutdown_detaches_media_while_a_provider_close_waits_on_a_speech_stop(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2167,6 +2255,61 @@ async def test_shutdown_detaches_a_failing_leg_twice_at_most_while_the_speech_st
     finally:
         speech.stop_gate.set()
     await asyncio.wait_for(shutdown, 1)
+
+    assert transport.detach_calls == 2
+    assert session.media_session_id in service._media_attached
+    assert registry.get(session_id=session.media_session_id).state is MediaSessionState.FAILED
+
+
+class _RetryHeldTransport(FakeMediaTransport):
+    """A media-transport double that refuses its first two detaches and holds the second open."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.failing_detaches = 2
+        self.retry_started = asyncio.Event()
+        self.retry_gate = asyncio.Event()
+
+    async def detach(self, *, session_id: MediaSessionId) -> None:
+        """Refuses the first detach at once and the second once released; a third succeeds.
+
+        Args:
+            session_id: The media session being detached.
+        """
+        if self.detach_calls == 1:
+            self.retry_started.set()
+            await self.retry_gate.wait()
+        await super().detach(session_id=session_id)
+
+
+async def test_overlapping_shutdowns_never_detach_a_leg_a_third_time() -> None:
+    """L-127(4): a second shutdown joins the leg's retry still running instead of starting one.
+
+    The first detach is refused at once, so the first shutdown's task for the media leg retries
+    it. While that retry is held, a second shutdown takes the legs over: it joins that task
+    instead of starting its own, so once the retry is refused too no third detach follows, and the
+    leg stays tracked. The wait_for calls are the test's watchdogs.
+    """
+    transport = _RetryHeldTransport()
+    registry = SessionRegistry()
+    service = _service(
+        transport=transport,
+        speech=FakeSpeech(),
+        sink=RecordingTranscriptSink(),
+        registry=registry,
+        clock=FrozenClock(),
+    )
+    session = await _start(service)
+
+    first = asyncio.create_task(service.shutdown())
+    try:
+        await asyncio.wait_for(transport.retry_started.wait(), 1)
+        second = asyncio.create_task(service.shutdown())
+        # The second shutdown takes every tracked leg over before its first await.
+        await asyncio.sleep(0)
+    finally:
+        transport.retry_gate.set()
+    await asyncio.wait_for(asyncio.gather(first, second), 1)
 
     assert transport.detach_calls == 2
     assert session.media_session_id in service._media_attached
@@ -3416,6 +3559,118 @@ async def test_a_request_cancelled_in_its_tls_negotiation_closes_the_stream_it_o
 
     assert opened.closed
     assert not answered.closed
+
+
+async def test_a_pool_close_that_ends_at_once_still_closes_a_stream_still_opening(
+    settings: Settings,
+) -> None:
+    """L-127(4): the bounded close closes a connection still opening, which the pool never does.
+
+    The request's stream is reported as httpcore reports a new connection's TCP stream, then the
+    request stalls as a TLS peer that never answers the ClientHello. The pool holds no connection
+    that finished opening, so its own close ends at once, well before the deadline; the client's
+    close still closes that stream before it returns. The wait_for calls are the test's watchdogs.
+    """
+    opened = _RecordingNetworkStream()
+    negotiating = asyncio.Event()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        trace = request.extensions["trace"]
+        await trace("connection.connect_tcp.complete", {"return_value": opened})
+        negotiating.set()
+        await asyncio.Event().wait()
+        return httpx.Response(200, content=b"{}")
+
+    http = HttpClient(settings, transport=httpx.MockTransport(handler))
+    post = asyncio.create_task(http.post_bytes("/stall", headers={}, content=b"{}"))
+    try:
+        await asyncio.wait_for(negotiating.wait(), 1)
+        deadline = asyncio.get_running_loop().time() + 1
+        await asyncio.wait_for(http.aclose(deadline=deadline), 1)
+        closed_by_the_client_close = opened.closed
+    finally:
+        post.cancel()
+        await asyncio.gather(post, return_exceptions=True)
+
+    assert closed_by_the_client_close
+
+
+class _PooledNetworkStream:
+    """A pooled connection's network stream, held by its pool alone; its close is recorded."""
+
+    def __init__(self, closed: list[int], index: int, *, error: OSError | None) -> None:
+        self._closed = closed
+        self._index = index
+        self._error = error
+
+    async def aclose(self) -> None:
+        """Records the close by the stream's index, then fails it when built to.
+
+        Raises:
+            OSError: The error the stream was built with, as a socket's shutdown can raise.
+        """
+        self._closed.append(self._index)
+        if self._error is not None:
+            raise self._error
+
+
+class _DroppingPool(httpx.AsyncBaseTransport):
+    """A pool that alone holds its connections' streams and drops every one as its close begins.
+
+    Each answered request opened one connection, its stream reported as httpcore reports it. The
+    close then closes only the first, whose close fails, as one failing close stops a pool that
+    closes its connections one after another; the streams it dropped are then held by no one.
+    """
+
+    def __init__(self, error: OSError) -> None:
+        self.closed: list[int] = []
+        self._error = error
+        self._streams: list[_PooledNetworkStream] = []
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        """Opens one connection for the request and answers it.
+
+        Args:
+            request: The request the client sends.
+
+        Returns:
+            An empty JSON answer.
+        """
+        error = None if self._streams else self._error
+        stream = _PooledNetworkStream(self.closed, len(self._streams), error=error)
+        self._streams.append(stream)
+        trace = request.extensions["trace"]
+        await trace("connection.connect_tcp.complete", {"return_value": stream})
+        return httpx.Response(200, content=b"{}")
+
+    async def aclose(self) -> None:
+        """Drops every stream, then closes the first, whose close fails."""
+        first = self._streams[0]
+        self._streams.clear()
+        await first.aclose()
+
+
+async def test_a_failing_pool_close_still_closes_every_stream_before_its_error_is_raised(
+    settings: Settings,
+) -> None:
+    """L-127(4): one failing close never leaves the pool's other sockets open.
+
+    Three answered requests leave three pooled connections. The pool's close drops all three and
+    fails at the first, so the other two are held by no one but the client, which took them
+    before that close began: each is still closed, and the pool's own error is raised after.
+    """
+    refused = OSError("the first socket refused its close")
+    pool = _DroppingPool(refused)
+    http = HttpClient(settings, transport=pool)
+    for _ in range(3):
+        await http.post_bytes("/pooled", headers={}, content=b"{}")
+    deadline = asyncio.get_running_loop().time() + 1
+
+    with pytest.raises(OSError, match="refused its close") as raised:
+        await asyncio.wait_for(http.aclose(deadline=deadline), 1)
+
+    assert raised.value is refused
+    assert sorted(set(pool.closed)) == [0, 1, 2]
 
 
 async def test_the_webhook_client_representation_leaves_url_credentials_out(
@@ -8022,14 +8277,25 @@ async def test_a_table_cell_whose_text_is_not_a_string_is_tool_refused(
         await DoclingExtractor().extract(_DOCUMENT)
 
 
+@pytest.mark.parametrize(
+    "error",
+    [
+        ModuleNotFoundError("docling"),
+        OSError("a native library under docling could not be loaded"),
+    ],
+)
 async def test_a_missing_docling_runtime_is_tool_unavailable(
     monkeypatch: pytest.MonkeyPatch,
+    error: Exception,
 ) -> None:
-    """A deployment without Docling boots and answers ToolUnavailableError, never a 500."""
+    """A deployment without Docling boots and answers ToolUnavailableError, never a 500.
+
+    Docling missing raises ImportError on its lazy import, and a native library beneath it that
+    cannot be loaded raises OSError there; both leave the runtime unavailable.
+    """
 
     def _raise_missing(_name: str) -> object:
-        msg = "docling"
-        raise ModuleNotFoundError(msg)
+        raise error
 
     monkeypatch.setattr(importlib, "import_module", _raise_missing)
 
@@ -8300,6 +8566,39 @@ async def test_text_cut_at_the_cap_never_splits_an_escape(
     extracted = await DoclingExtractor().extract(_DOCUMENT)
 
     assert extracted.text == "a" * (MAX_TOOL_TEXT_CHARS - 1)
+
+
+@pytest.mark.parametrize(
+    ("room", "item", "tail"),
+    [
+        (8, _FakeItem("*\n\n1.2"), "\\*\n\n1"),
+        (8, _FakeItem("x\n\n1.*y"), "x\n\n1\\."),
+        (9, _FakeItem("*\n\niv)x"), "\\*\n\niv"),
+        (8, _FakeItem("*\n\nb.x"), "\\*\n\nb"),
+        (11, _FakeItem("a\n\n1.2", label=_Label.LIST_ITEM), "- a\n\n  1"),
+    ],
+)
+async def test_a_cut_never_leaves_a_line_holding_only_an_ordinal_and_its_delimiter(
+    monkeypatch: pytest.MonkeyPatch,
+    room: int,
+    item: _FakeItem,
+    tail: str,
+) -> None:
+    """A cut right after an ordinal and its delimiter never leaves an empty ordered list.
+
+    Written whole, each such ordinal has more text after it on its line, so it opens no list and
+    is not escaped; the escapes and indentation before it push the written item past the room
+    left, and a cut right after its delimiter would leave that line a bare list marker, which
+    pandoc's Markdown (and CommonMark, for digits) reads as an empty ordered list. The delimiter
+    is escaped when the escape fits, as once a lone backslash was dropped, and dropped when it
+    does not, digits, a Roman numeral and a letter alike, under a list item's indentation too.
+    """
+    lead = "p" * (MAX_TOOL_TEXT_CHARS - room)
+    _install(monkeypatch, _Script(), items=[_FakeItem(lead), item])
+
+    extracted = await DoclingExtractor().extract(_DOCUMENT)
+
+    assert extracted.text == lead + _ITEM_SEPARATOR + tail
 
 
 async def test_a_code_item_keeps_its_longest_prefix_that_fits_with_its_own_fences(
@@ -9476,8 +9775,11 @@ Related_tickets: L-92, L-111, L-120
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import functools
 import json
 import os
+import signal
 import sys
 from collections.abc import Mapping
 from typing import cast
@@ -9504,6 +9806,21 @@ _IMAGE = OcrInput(content_type="image/png", data=b"synthetic-png")
 _HANG = "import threading; threading.Event().wait()"
 # The test's own bound on a call whose CLI is bounded much sooner; reaching it fails the test.
 _WATCHDOG_SECONDS = 5.0
+# A stand-in CLI that, asked to stop, writes far more than asyncio keeps unread before it kills
+# itself, as a CLI killed while it still writes leaves that output behind. SIGUSR1 asks, because
+# SIGKILL cannot be caught to write first; ready tells that the handler is in place.
+_FLOOD_THEN_DIE = (
+    "import os, signal, sys\n"
+    "def flood(*_):\n"
+    "    sys.stdout.buffer.write(b'z' * 2**20)\n"
+    "    sys.stdout.buffer.flush()\n"
+    "    os.kill(os.getpid(), signal.SIGKILL)\n"
+    "signal.signal(signal.SIGUSR1, flood)\n"
+    "sys.stdout.buffer.write(b'ready\\n')\n"
+    "sys.stdout.buffer.flush()\n"
+    "while True:\n"
+    "    signal.pause()\n"
+)
 
 
 class _StandIn:
@@ -9535,6 +9852,35 @@ class _StandIn:
         )
         self.processes.append(process)
         self.started.set()
+        return process
+
+
+class _FloodingStandIn(_StandIn):
+    """Starts the flooding stand-in and hands it over once it is ready; its kill sends SIGUSR1."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        super().__init__(monkeypatch, _FLOOD_THEN_DIE)
+        self.ready = asyncio.Event()
+        self._monkeypatch = monkeypatch
+
+    async def __call__(
+        self,
+        program: str,
+        *args: str,
+        stdin: int,
+        stdout: int,
+        stderr: int,
+        env: Mapping[str, str],
+    ) -> asyncio.subprocess.Process:
+        """Starts the stand-in, reads its ready line, then routes its kill to SIGUSR1."""
+        process = await super().__call__(
+            program, *args, stdin=stdin, stdout=stdout, stderr=stderr, env=env
+        )
+        assert process.stdout is not None
+        await process.stdout.readline()
+        asked = functools.partial(process.send_signal, signal.SIGUSR1)
+        self._monkeypatch.setattr(process, "kill", asked)
+        self.ready.set()
         return process
 
 
@@ -9672,16 +10018,67 @@ async def test_a_cancelled_recognition_kills_and_reaps_its_cli(
     _assert_reaped(hung.processes[0])
 
 
+@pytest.mark.parametrize("ending", ["cancelled", "timed out"])
+async def test_a_cli_killed_while_it_still_writes_is_reaped_with_its_output_dropped(
+    monkeypatch: pytest.MonkeyPatch,
+    ending: str,
+) -> None:
+    """A CLI killed while it still writes is reaped once its output is read to its end, unkept.
+
+    asyncio reports a child's exit only once its stdout has closed, and it stops reading a pipe
+    whose unread output passed its buffer bound. The stand-in writes far past that bound only
+    once the call was cancelled or timed out, so its reader has stopped: a reap that only waited
+    would never end. The outer wait is the test's watchdog; past it the test ends the stand-in
+    and reads its pipe itself, so a reap that hangs fails the test instead of hanging it.
+    """
+    if ending == "timed out":
+        monkeypatch.setattr(tesseract_ocr, "TESSERACT_TIMEOUT_SECONDS", 0.05)
+    cli = _FloodingStandIn(monkeypatch)
+    recognition = asyncio.create_task(TesseractOcr().recognize(_IMAGE))
+    await asyncio.wait_for(cli.ready.wait(), _WATCHDOG_SECONDS)
+    if ending == "cancelled":
+        recognition.cancel()
+
+    done, _ = await asyncio.wait([recognition], timeout=_WATCHDOG_SECONDS)
+    process = cli.processes[0]
+    if not done:
+        with contextlib.suppress(ProcessLookupError):
+            process.send_signal(signal.SIGKILL)
+        assert process.stdout is not None
+        await asyncio.wait_for(process.stdout.read(), _WATCHDOG_SECONDS)
+        await asyncio.wait([recognition], timeout=_WATCHDOG_SECONDS)
+
+    assert done == {recognition}
+    if ending == "cancelled":
+        assert recognition.cancelled()
+    else:
+        assert isinstance(recognition.exception(), ToolTimeoutError)
+    assert process.returncode == -signal.SIGKILL
+    _assert_reaped(process)
+
+
+class _FailedPipeProcess(GatedProcess):
+    """A child-process double whose stdout fails as it is killed, as a pipe whose read failed."""
+
+    def kill(self) -> None:
+        """Records the kill, then fails the stdout read."""
+        super().kill()
+        self.stdout.set_exception(OSError("the pipe failed"))
+
+
+@pytest.mark.parametrize("stdout_end", ["closed", "failed"])
 async def test_a_cancellation_during_the_cli_reap_waits_for_the_cli_to_exit(
     monkeypatch: pytest.MonkeyPatch,
+    stdout_end: str,
 ) -> None:
     """A second cancellation that lands while the killed CLI is reaped is held until it exits.
 
     The CLI double never answers and exits only when the test opens its gate, so a reap that let
-    the cancellation through would finish with the CLI still running; the outer waits are the
-    test's watchdogs.
+    the cancellation through would finish with the CLI still running. Its stdout closes at the
+    kill, or fails there, and either way the reap still waits for the exit; the outer waits are
+    the test's watchdogs.
     """
-    cli = GatedProcess()
+    cli = GatedProcess() if stdout_end == "closed" else _FailedPipeProcess()
     started = asyncio.Event()
 
     async def _start(*_args: object, **_kwargs: object) -> asyncio.subprocess.Process:
