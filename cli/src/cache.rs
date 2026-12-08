@@ -206,12 +206,16 @@ enum TreeKind {
     /// A checkout someone works in: whatever the export leaves out is skipped.
     Working,
     /// A tree the export wrote. It holds exactly what the export wrote, so an excluded name, a
-    /// special file, a symlink or an empty directory means the tree changed afterwards: it is
-    /// refused, never skipped, because a lookup could otherwise read bytes the digest never
-    /// covered (or find an empty directory that hides a file of the same name elsewhere).
+    /// special file, a symlink, an empty directory or a file with other names (hard links) means
+    /// the tree changed afterwards: it is refused, never skipped, because a lookup could otherwise
+    /// read bytes the digest never covered (or find an empty directory that hides a file of the
+    /// same name elsewhere), and a file with other names cannot be made read-only without
+    /// changing them (see [`Dir::make_file_read_only`]).
     Export,
     /// A tree the cache published: an [`TreeKind::Export`] whose every directory and file is
-    /// read-only, as publication left it. A writable one may have been changed since.
+    /// read-only, as publication left it. A writable one may have been changed since. A file
+    /// that has gained another name since (a deduplicating backup tool, say) is accepted: the
+    /// name shares its permissions, so while the file is read-only no name can change it.
     Published,
 }
 
@@ -312,6 +316,14 @@ fn hash_dir(
             let (file, len) = dir
                 .open_file(&name)?
                 .ok_or_else(|| not_regular(&rel, &path))?;
+            if kind == TreeKind::Export
+                && dir::link_count(&file).map_err(|e| HachiError::io(&path, e))? > 1
+            {
+                return Err(HachiError::StackTree(format!(
+                    "cached stack tree holds '{rel}' ({}), a file with other names (hard links), which the export never creates",
+                    path.display()
+                )));
+            }
             if kind == TreeKind::Published
                 && dir::is_writable(&file).map_err(|e| HachiError::io(&path, e))?
             {
@@ -1742,7 +1754,9 @@ fn discard_fetch_dir(stage_dir: &Path, fetch_dir: &Path) -> Result<()> {
 /// `root` must be a directory, not a symlink. Every directory below it is opened and listed
 /// through the handle of the directory holding it, and every entry is changed through a handle
 /// opened without following a symlink, so nothing outside the tree is ever reached: a symlink
-/// inside is left alone, and a directory swapped for a symlink meanwhile is refused.
+/// inside is left alone, and a directory swapped for a symlink meanwhile is refused. A file with
+/// other names (hard links), which the export never creates, is refused rather than changed or
+/// left writable (see [`Dir::make_file_read_only`]), so publication stops there.
 pub fn set_read_only_recursive(root: &Path) -> Result<()> {
     make_tree_read_only(&Dir::open(root)?)
 }
@@ -2882,7 +2896,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn read_only_conversion_skips_hard_linked_regular_files() {
+    fn staging_refuses_a_hard_linked_file_and_leaves_its_other_name_unchanged() {
         use std::os::unix::fs::PermissionsExt;
 
         let base = scratch("read-only-hardlink");
@@ -2890,14 +2904,31 @@ mod tests {
         fs::write(&outside, "kept = true\n").expect("write");
         fs::set_permissions(&outside, fs::Permissions::from_mode(0o644)).expect("chmod");
         let tree = base.join("tree");
-        fs::create_dir_all(&tree).expect("mkdir");
-        fs::hard_link(&outside, tree.join("link.toml")).expect("hard link");
-        set_read_only_recursive(&tree).expect("read-only tree");
-        let mode = fs::metadata(&outside).expect("stat").permissions().mode() & 0o7777;
-        assert_eq!(
-            mode, 0o644,
-            "hard-linked file outside the tree changed mode"
+        write(&tree.join("_cross_target/a.toml"), "a = 1\n");
+        fs::hard_link(&outside, tree.join("_cross_target/link.toml")).expect("hard link");
+        let mode = || fs::metadata(&outside).expect("stat").permissions().mode() & 0o7777;
+
+        // The export never creates a second name: its digest refuses the tree at once, and so
+        // does the read-only conversion, without reporting the file read-only or changing it.
+        let err = exported_tree_sha256(&tree).expect_err("a hard link in the export");
+        assert!(
+            err.to_string().contains("which the export never creates"),
+            "{err}"
         );
+        let err = set_read_only_recursive(&tree).expect_err("a hard link in the export");
+        assert!(err.to_string().contains("names (hard links)"), "{err}");
+        assert_eq!(mode(), 0o644, "the file outside the tree changed mode");
+        remove_read_only_tree(&tree).expect("cleanup");
+
+        // A published file that gains another name later (a deduplicating backup tool, say)
+        // stays read-only through every name, so the published tree still verifies.
+        write(&tree.join("_cross_target/a.toml"), "a = 1\n");
+        let digest = exported_tree_sha256(&tree).expect("export digest");
+        set_read_only_recursive(&tree).expect("publish read-only");
+        fs::hard_link(tree.join("_cross_target/a.toml"), base.join("backup.toml"))
+            .expect("hard link");
+        let published = tree_sha256_of(&Dir::open(&tree).expect("open"), TreeKind::Published);
+        assert_eq!(published.expect("published digest"), digest);
         remove_read_only_tree(&base).expect("cleanup");
     }
 

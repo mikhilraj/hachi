@@ -148,6 +148,11 @@ impl Dir {
     /// [`Dir::make_read_only`] for the regular file `name` of this directory, opened without
     /// following a symlink (a symlink is refused, as is anything else that is no regular file).
     /// On Windows a file gets its read-only attribute, which keeps everyone from writing it.
+    ///
+    /// On Unix and Windows a file with other names (hard links) is refused too and left
+    /// unchanged, whatever its permissions: every name shares them (on Windows the read-only
+    /// attribute), so changing them would change files elsewhere, and leaving them would let the
+    /// other names write it.
     pub(crate) fn make_file_read_only(&self, name: &str) -> Result<bool> {
         check_component(name, &self.path)?;
         imp::make_file_read_only(self, name)
@@ -197,7 +202,17 @@ impl Dir {
     }
 
     /// Rename the entry `from` of this directory to `to` in `to_dir` without replacing anything
-    /// already there (an existing destination yields `AlreadyExists`).
+    /// already there: an existing destination of any kind, a symlink included, yields an error
+    /// of kind `AlreadyExists`, and no symlink is ever followed.
+    ///
+    /// Where the platform and file system offer it, this is one atomic call that refuses an
+    /// existing destination: `renameatx_np` with `RENAME_EXCL` on Apple platforms, `renameat2`
+    /// with `RENAME_NOREPLACE` on Linux and Android, and on Windows a rename without its replace
+    /// flag. On Unix a file system without that call gets a hard link at `to` (which refuses an
+    /// existing one) and then the removal of `from`. A Unix file system with neither (exFAT on
+    /// macOS, for example), and platforms other than Unix and Windows, get a look at `to`
+    /// followed by a plain rename: there an entry that another process creates at `to` between
+    /// the two is replaced.
     pub(crate) fn rename_new(&self, from: &str, to_dir: &Dir, to: &str) -> Result<()> {
         check_component(from, &self.path)?;
         check_component(to, &to_dir.path)?;
@@ -274,6 +289,39 @@ fn check_component(name: &str, within: &Path) -> Result<()> {
 
 fn symlink_refused(path: &Path) -> HachiError {
     HachiError::PathEscape(format!("symlink refused at '{}'", path.display()))
+}
+
+/// The refusal to make the file at `path` read-only because it has `links` names (see
+/// [`Dir::make_file_read_only`]).
+#[cfg(any(unix, windows))]
+fn other_names_refused(path: &Path, links: u64) -> HachiError {
+    HachiError::io(
+        path,
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to make it read-only: it has {links} names (hard links), which all share its permissions"
+            ),
+        ),
+    )
+}
+
+/// How many names (hard links) the opened file has; `1` where the platform cannot tell.
+pub(crate) fn link_count(file: &File) -> std::io::Result<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(file.metadata()?.nlink())
+    }
+    #[cfg(windows)]
+    {
+        imp::link_count(file)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        Ok(1)
+    }
 }
 
 /// Whether anyone may write to the opened file: on Unix a write permission bit, or on macOS an
@@ -364,15 +412,6 @@ mod imp {
             Some(libc::ENOENT | libc::ENOTDIR) => Ok(None),
             _ => Err(err),
         }
-    }
-
-    /// How many directory entries name the same file (always `1` for a directory).
-    fn nlink_of(fd: RawFd) -> io::Result<libc::nlink_t> {
-        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstat(fd, &mut stat) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(stat.st_nlink)
     }
 
     /// The permission bits of the open descriptor `fd`.
@@ -615,8 +654,9 @@ mod imp {
                 io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"),
             ));
         }
-        if nlink_of(file.as_raw_fd()).map_err(|e| HachiError::io(&path, e))? > 1 {
-            return Ok(true);
+        let links = super::link_count(&file).map_err(|e| HachiError::io(&path, e))?;
+        if links > 1 {
+            return Err(super::other_names_refused(&path, links));
         }
         make_fd_read_only(file.as_raw_fd(), &path)
     }
@@ -654,49 +694,226 @@ mod imp {
             .map_err(|e| HachiError::io(dir.path.join(name), e))
     }
 
+    /// `renameat(from_dir, from, to_dir, to)`, which replaces a file at `to` and never follows a
+    /// symlink at either name.
+    fn rename_at(from_dir: RawFd, from: &CStr, to_dir: RawFd, to: &CStr) -> io::Result<()> {
+        // SAFETY: both descriptors are open directories and both names are NUL-terminated.
+        if unsafe { libc::renameat(from_dir, from.as_ptr(), to_dir, to.as_ptr()) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
     pub(super) fn rename(from_dir: &Dir, from: &str, to_dir: &Dir, to: &str) -> Result<()> {
         let (c_from, c_to) = (c_name(from_dir, from)?, c_name(to_dir, to)?);
+        rename_at(
+            from_dir.fd.as_raw_fd(),
+            &c_from,
+            to_dir.fd.as_raw_fd(),
+            &c_to,
+        )
+        .map_err(|e| HachiError::io(to_dir.path.join(to), e))
+    }
+
+    /// The ways [`rename_new`] renames without replacing, in the order it tries them: each one
+    /// only where every way before it is missing on this platform or file system.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    pub(super) enum NoReplace {
+        /// One system call that refuses an existing destination (see [`rename_native`]).
+        Native,
+        /// A hard link at the destination, which refuses an existing one, then the removal of the
+        /// source.
+        Link,
+        /// A look at the destination, refusing anything there, then a plain rename.
+        Look,
+    }
+
+    pub(super) fn rename_new(from_dir: &Dir, from: &str, to_dir: &Dir, to: &str) -> Result<()> {
+        rename_new_from(NoReplace::Native, from_dir, from, to_dir, to)
+    }
+
+    /// [`rename_new`] starting with the way `first` (tests start with each one).
+    pub(super) fn rename_new_from(
+        first: NoReplace,
+        from_dir: &Dir,
+        from: &str,
+        to_dir: &Dir,
+        to: &str,
+    ) -> Result<()> {
+        let (c_from, c_to) = (c_name(from_dir, from)?, c_name(to_dir, to)?);
+        let (from_fd, to_fd) = (from_dir.fd.as_raw_fd(), to_dir.fd.as_raw_fd());
+        let dest = || to_dir.path.join(to);
+        if first < NoReplace::Link {
+            match rename_native(from_fd, &c_from, to_fd, &c_to) {
+                Err(err) if lacks_native_rename(&err) => {}
+                renamed => return renamed.map_err(|e| HachiError::io(dest(), e)),
+            }
+        }
+        if first < NoReplace::Look {
+            // SAFETY: both descriptors are open directories and both names are NUL-terminated.
+            let linked = unsafe { libc::linkat(from_fd, c_from.as_ptr(), to_fd, c_to.as_ptr(), 0) };
+            if linked == 0 {
+                return unlink_at(from_fd, &c_from, 0).map_err(|e| {
+                    let _ = unlink_at(to_fd, &c_to, 0);
+                    HachiError::io(from_dir.path.join(from), e)
+                });
+            }
+            let err = io::Error::last_os_error();
+            if !lacks_hard_links(&err) {
+                return Err(HachiError::io(dest(), err));
+            }
+        }
+        // No way above is available: refuse whatever is at `to`, looked at without following a
+        // symlink, then rename. The rename follows no symlink either: one put at `to` meanwhile
+        // is replaced itself. Only an entry that another process creates at `to` in between is
+        // replaced, which a file system without both ways above gives no means to rule out.
+        if kind_at(to_fd, &c_to)
+            .map_err(|e| HachiError::io(dest(), e))?
+            .is_some()
+        {
+            return Err(HachiError::io(
+                dest(),
+                io::Error::from_raw_os_error(libc::EEXIST),
+            ));
+        }
+        rename_at(from_fd, &c_from, to_fd, &c_to).map_err(|e| HachiError::io(dest(), e))
+    }
+
+    /// Whether a native no-replace rename failed because this system or file system lacks it:
+    /// no such system call (`ENOSYS`, or `EPERM` from a system call filter that does not know
+    /// it), no such flag (`EINVAL`), or a file system without the operation (`ENOTSUP`,
+    /// `EOPNOTSUPP`). An existing destination is `EEXIST` instead.
+    fn lacks_native_rename(err: &io::Error) -> bool {
+        err.raw_os_error().is_some_and(|code| {
+            [
+                libc::ENOSYS,
+                libc::EPERM,
+                libc::EINVAL,
+                libc::ENOTSUP,
+                libc::EOPNOTSUPP,
+            ]
+            .contains(&code)
+        })
+    }
+
+    /// Whether `linkat` failed because the file system has no hard links, or none it allows
+    /// here: `EPERM` (Linux), `ENOTSUP` or `EOPNOTSUPP` (macOS), `EMLINK`, `EXDEV` or `ENOSYS`.
+    /// An existing destination is `EEXIST` instead.
+    fn lacks_hard_links(err: &io::Error) -> bool {
+        err.raw_os_error().is_some_and(|code| {
+            [
+                libc::EPERM,
+                libc::ENOTSUP,
+                libc::EOPNOTSUPP,
+                libc::EMLINK,
+                libc::EXDEV,
+                libc::ENOSYS,
+            ]
+            .contains(&code)
+        })
+    }
+
+    /// Rename `from` of `from_dir` to `to` of `to_dir` in one system call that refuses an
+    /// existing `to` (`EEXIST`): `renameatx_np` with `RENAME_EXCL`.
+    #[cfg(target_vendor = "apple")]
+    fn rename_native(from_dir: RawFd, from: &CStr, to_dir: RawFd, to: &CStr) -> io::Result<()> {
         // SAFETY: both descriptors are open directories and both names are NUL-terminated.
         let renamed = unsafe {
-            libc::renameat(
-                from_dir.fd.as_raw_fd(),
-                c_from.as_ptr(),
-                to_dir.fd.as_raw_fd(),
-                c_to.as_ptr(),
+            libc::renameatx_np(
+                from_dir,
+                from.as_ptr(),
+                to_dir,
+                to.as_ptr(),
+                libc::RENAME_EXCL,
             )
         };
         if renamed == 0 {
             Ok(())
         } else {
-            Err(HachiError::io(
-                to_dir.path.join(to),
-                io::Error::last_os_error(),
-            ))
+            Err(io::Error::last_os_error())
         }
     }
 
-    pub(super) fn rename_new(from_dir: &Dir, from: &str, to_dir: &Dir, to: &str) -> Result<()> {
-        let (c_from, c_to) = (c_name(from_dir, from)?, c_name(to_dir, to)?);
-        // SAFETY: both descriptors are open directories; names are NUL-terminated.
-        let linked = unsafe {
-            libc::linkat(
-                from_dir.fd.as_raw_fd(),
-                c_from.as_ptr(),
-                to_dir.fd.as_raw_fd(),
-                c_to.as_ptr(),
-                0,
+    /// [`rename_native`] on Linux: the `renameat2` system call with `RENAME_NOREPLACE`, made
+    /// directly, so it needs no particular C library version (a kernel older than 3.15 answers
+    /// `ENOSYS`).
+    #[cfg(all(
+        target_os = "linux",
+        any(target_env = "gnu", target_env = "musl", target_env = "ohos")
+    ))]
+    fn rename_native(from_dir: RawFd, from: &CStr, to_dir: RawFd, to: &CStr) -> io::Result<()> {
+        // SAFETY: both descriptors are open directories, both names are NUL-terminated, and
+        // `renameat2` takes exactly these five arguments.
+        let renamed = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                from_dir,
+                from.as_ptr(),
+                to_dir,
+                to.as_ptr(),
+                libc::RENAME_NOREPLACE,
             )
         };
-        if linked != 0 {
-            return Err(HachiError::io(
-                to_dir.path.join(to),
-                io::Error::last_os_error(),
-            ));
+        if renamed == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
         }
-        unlink_at(from_dir.fd.as_raw_fd(), &c_from, 0).map_err(|e| {
-            let _ = unlink_at(to_dir.fd.as_raw_fd(), &c_to, 0);
-            HachiError::io(from_dir.path.join(from), e)
-        })
+    }
+
+    /// [`rename_native`] on Android: bionic's `renameat2` with `RENAME_NOREPLACE`, looked up when
+    /// first needed. Bionic has it from API level 30 on, and only from then on does every app
+    /// sandbox's system call filter allow the call (Android 8.0 ends a process that makes it), so
+    /// it is never made as a raw system call: without the function this answers `ENOSYS`.
+    #[cfg(target_os = "android")]
+    fn rename_native(from_dir: RawFd, from: &CStr, to_dir: RawFd, to: &CStr) -> io::Result<()> {
+        type RenameAt2 = unsafe extern "C" fn(
+            libc::c_int,
+            *const libc::c_char,
+            libc::c_int,
+            *const libc::c_char,
+            libc::c_uint,
+        ) -> libc::c_int;
+        static RENAMEAT2: std::sync::OnceLock<Option<RenameAt2>> = std::sync::OnceLock::new();
+        let renameat2 = RENAMEAT2.get_or_init(|| {
+            // SAFETY: looks up a symbol by its NUL-terminated name in the loaded libraries.
+            let symbol = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"renameat2".as_ptr()) };
+            // SAFETY: a non-null `renameat2` from bionic is a function of exactly this type.
+            (!symbol.is_null())
+                .then(|| unsafe { std::mem::transmute::<*mut libc::c_void, RenameAt2>(symbol) })
+        });
+        let Some(renameat2) = renameat2 else {
+            return Err(io::Error::from_raw_os_error(libc::ENOSYS));
+        };
+        // SAFETY: both descriptors are open directories and both names are NUL-terminated.
+        let renamed = unsafe {
+            renameat2(
+                from_dir,
+                from.as_ptr(),
+                to_dir,
+                to.as_ptr(),
+                libc::RENAME_NOREPLACE as libc::c_uint,
+            )
+        };
+        if renamed == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    /// [`rename_native`] where no such call is known: always `ENOSYS`.
+    #[cfg(not(any(
+        target_vendor = "apple",
+        all(
+            target_os = "linux",
+            any(target_env = "gnu", target_env = "musl", target_env = "ohos")
+        ),
+        target_os = "android"
+    )))]
+    fn rename_native(_: RawFd, _: &CStr, _: RawFd, _: &CStr) -> io::Result<()> {
+        Err(io::Error::from_raw_os_error(libc::ENOSYS))
     }
 
     /// `unlinkat(dir, name, flags)`.
@@ -1769,10 +1986,18 @@ mod imp {
         }
     }
 
+    /// How many names (hard links) the open file has.
+    pub(super) fn link_count(file: &File) -> io::Result<u64> {
+        Ok(u64::from(info(file)?.links))
+    }
+
     pub(super) fn make_file_read_only(dir: &Dir, name: &str) -> Result<bool> {
         let path = dir.path.join(name);
         let (_, found) = open_file_attributes(dir, name, FILE_READ_ATTRIBUTES)?;
-        if found.links > 1 || found.attributes & FILE_ATTRIBUTE_READONLY != 0 {
+        if found.links > 1 {
+            return Err(super::other_names_refused(&path, u64::from(found.links)));
+        }
+        if found.attributes & FILE_ATTRIBUTE_READONLY != 0 {
             return Ok(true);
         }
         let (file, _) =
@@ -2295,11 +2520,16 @@ mod imp {
 
     pub(super) fn rename_new(from_dir: &Dir, from: &str, to_dir: &Dir, to: &str) -> Result<()> {
         let dest = to_dir.path.join(to);
-        if dest.exists() {
-            return Err(HachiError::AlreadyExists(format!(
-                "{} already exists",
-                dest.display()
-            )));
+        // Anything there is refused, a dangling symlink included.
+        match fs::symlink_metadata(&dest) {
+            Ok(_) => {
+                return Err(HachiError::io(
+                    &dest,
+                    io::Error::from(io::ErrorKind::AlreadyExists),
+                ));
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(HachiError::io(&dest, err)),
         }
         fs::rename(from_dir.path.join(from), &dest).map_err(|e| HachiError::io(&dest, e))
     }
@@ -2533,6 +2763,72 @@ mod tests {
     }
 
     #[test]
+    fn every_way_of_renaming_without_replacing_refuses_whatever_is_there() {
+        use imp::NoReplace;
+
+        let base = scratch("rename-new");
+        let outside = base.join("outside.toml");
+        fs::write(&outside, "outside").expect("write");
+        // Each way on its own, as on a file system that lacks the ways before it.
+        for way in [NoReplace::Native, NoReplace::Link, NoReplace::Look] {
+            let root = base.join(format!("{way:?}"));
+            fs::create_dir_all(root.join("taken-dir")).expect("mkdir");
+            symlink(&outside, root.join("taken-link")).expect("symlink");
+            symlink(base.join("missing"), root.join("dangling")).expect("symlink");
+            let dir = Dir::open(&root).expect("open");
+
+            fs::write(root.join("new"), "first").expect("write");
+            imp::rename_new_from(way, &dir, "new", &dir, "published").expect("a free name");
+            assert_eq!(
+                fs::read_to_string(root.join("published")).expect("read"),
+                "first"
+            );
+            assert!(
+                fs::symlink_metadata(root.join("new")).is_err(),
+                "{way:?}: the source name is still there"
+            );
+            assert_eq!(
+                fs::metadata(root.join("published")).expect("stat").nlink(),
+                1,
+                "{way:?}: the published file kept a second name"
+            );
+
+            fs::write(root.join("new"), "second").expect("write");
+            for taken in ["published", "taken-dir", "taken-link", "dangling"] {
+                let err = imp::rename_new_from(way, &dir, "new", &dir, taken)
+                    .expect_err("an existing destination");
+                assert!(
+                    matches!(&err, HachiError::Io { source, .. } if source.kind() == std::io::ErrorKind::AlreadyExists),
+                    "{way:?} onto {taken}: {err}"
+                );
+            }
+            assert_eq!(
+                fs::read_to_string(root.join("new")).expect("the source stays"),
+                "second"
+            );
+            assert_eq!(
+                fs::read_to_string(root.join("published")).expect("read"),
+                "first"
+            );
+            assert!(root.join("taken-dir").is_dir());
+            assert_eq!(
+                fs::read_link(root.join("taken-link")).expect("still a symlink"),
+                outside
+            );
+            assert_eq!(
+                fs::read_link(root.join("dangling")).expect("still a symlink"),
+                base.join("missing")
+            );
+            assert!(
+                fs::symlink_metadata(base.join("missing")).is_err(),
+                "{way:?}: a dangling symlink was followed"
+            );
+            assert_eq!(fs::read_to_string(&outside).expect("read"), "outside");
+        }
+        fs::remove_dir_all(&base).expect("cleanup");
+    }
+
+    #[test]
     fn removing_a_tree_never_changes_anything_outside_it() {
         // SAFETY: reads the effective user ID only.
         if unsafe { libc::geteuid() } == 0 {
@@ -2584,32 +2880,35 @@ mod tests {
     }
 
     #[test]
-    fn making_a_hard_linked_file_read_only_leaves_its_other_name_unchanged() {
+    fn a_hard_linked_file_is_refused_and_its_other_name_left_unchanged() {
         let base = scratch("ro-hardlink");
         let outside = base.join("outside");
         fs::create_dir_all(&outside).expect("mkdir");
-        fs::write(outside.join("shared"), "shared").expect("write");
         let root = base.join("root");
         fs::create_dir_all(root.join("sub")).expect("mkdir");
-        fs::hard_link(outside.join("shared"), root.join("sub/link")).expect("hard link");
-        let before = fs::symlink_metadata(outside.join("shared"))
-            .expect("stat")
-            .permissions()
-            .mode()
-            & 0o777;
-        Dir::open(&root.join("sub"))
-            .expect("open")
-            .make_file_read_only("link")
-            .expect("read-only");
-        let after = fs::symlink_metadata(outside.join("shared"))
-            .expect("stat")
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(
-            before, after,
-            "read-only conversion changed another hard link"
-        );
+        let sub = Dir::open(&root.join("sub")).expect("open");
+        let mode = |path: &Path| fs::symlink_metadata(path).expect("stat").mode() & 0o777;
+        // Writable or already read-only, a file with another name is never reported read-only
+        // and never changed.
+        for (name, before) in [("writable", 0o644), ("read-only", 0o444)] {
+            let shared = outside.join(name);
+            fs::write(&shared, "shared").expect("write");
+            fs::set_permissions(&shared, fs::Permissions::from_mode(before)).expect("chmod");
+            fs::hard_link(&shared, root.join("sub").join(name)).expect("hard link");
+            let err = sub
+                .make_file_read_only(name)
+                .expect_err("a file with two names");
+            assert!(err.to_string().contains("2 names (hard links)"), "{err}");
+            assert_eq!(
+                mode(&shared),
+                before,
+                "read-only conversion changed another hard link"
+            );
+        }
+        // With its other name gone, the same file is made read-only.
+        fs::remove_file(outside.join("writable")).expect("unlink");
+        assert!(sub.make_file_read_only("writable").expect("one name"));
+        assert_eq!(mode(&root.join("sub/writable")), 0o444);
         fs::remove_dir_all(&base).expect("cleanup");
     }
 }

@@ -283,11 +283,6 @@ impl QueryRoot {
         })
     }
 
-    /// Whether a regular file is at `rel`.
-    fn has_file(&self, rel: &str) -> Result<bool> {
-        Ok(self.open_file(rel)?.is_some())
-    }
-
     /// Whether `rel` is a directory, with no symlink on its path.
     fn is_dir(&self, rel: &str) -> Result<bool> {
         let normalized = normalize_relative_input(rel)?;
@@ -920,19 +915,34 @@ fn read_applicable_override(
 }
 
 /// Whether an applicable product override file exists for `rel_under_target`.
+///
+/// Every regular file there counts, except a `_cross_target` override whose `[metadata] binds`
+/// names no active target. One that cannot be read as text (not UTF-8, over the per-file size
+/// cap, or a failed read) counts as applying, as an unparseable one does: what it binds is
+/// unknown, and one such file must not fail the whole listing. Reaching the file is checked as
+/// for every read: a symlink on its path, or the file itself being one, is still refused.
 fn has_applicable_override(
     app: Option<&QueryRoot>,
     target: &str,
     rel_under_target: &str,
     active_set: &BTreeSet<&str>,
 ) -> Result<bool> {
+    let Some(app) = app else {
+        return Ok(false);
+    };
+    let rel = format!("product/overrides/{target}/{rel_under_target}");
+    let Some((file, len)) = app.open_file(&rel)? else {
+        return Ok(false);
+    };
     if target != ARBITER {
-        return match app {
-            Some(app) => app.has_file(&format!("product/overrides/{target}/{rel_under_target}")),
-            None => Ok(false),
-        };
+        return Ok(true);
     }
-    Ok(read_applicable_override(app, target, rel_under_target, active_set)?.is_some())
+    Ok(
+        read_text_capped(file, len, &app.path().join(&rel), MAX_QUERY_FILE_BYTES)
+            .ok()
+            .and_then(|text| toml::from_str::<toml::Value>(&text).ok())
+            .is_none_or(|parsed| rule_applies_to_active(target, &parsed, active_set)),
+    )
 }
 
 fn file_stem_string(rel: &str) -> String {

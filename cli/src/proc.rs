@@ -132,6 +132,25 @@ pub fn install_termination_handling() {
     imp::termination::install();
 }
 
+/// Run `step` with the termination signals held off: blocked on this thread, while a handler
+/// already running on another thread waits for `step` to return, as it does for a spawn (see
+/// [`install_termination_handling`]). A signal that arrives meanwhile is handled right after.
+///
+/// For short steps that change what the handler cleans up, so that it never sees one half done
+/// (such as a path created but not yet registered for its cleanup). Once the handler has begun
+/// ending this process, `step` is not run and an `Interrupted` error is returned instead. Off
+/// Unix there is no such handling, and `step` just runs.
+pub(crate) fn hold_termination<R>(step: impl FnOnce() -> R) -> io::Result<R> {
+    #[cfg(unix)]
+    {
+        imp::termination::hold(step)
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(step())
+    }
+}
+
 fn deadline_after(timeout: Duration) -> Instant {
     let clamped = timeout.min(Duration::from_secs(MAX_TIMEOUT_SECS));
     let now = Instant::now();
@@ -623,6 +642,23 @@ mod imp {
             let registration = register(child.id());
             // `_in_flight` is left first, then `blocked` restores this thread's signal mask.
             Ok((child, registration))
+        }
+
+        /// Run `step` with the termination signals held off (see
+        /// [`super::super::hold_termination`]).
+        pub(in super::super) fn hold<R>(step: impl FnOnce() -> R) -> io::Result<R> {
+            // Best effort, as in `Registration::finish`: if the mask cannot be changed, a handler
+            // on another thread still waits for `step`.
+            let _blocked = BlockedSignals::block().ok();
+            let _in_flight = InFlight::enter();
+            if TERMINATING.load(Ordering::SeqCst) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "this process is ending on a termination signal",
+                ));
+            }
+            // `_in_flight` is left first, then `_blocked` restores this thread's signal mask.
+            Ok(step())
         }
 
         fn register(pid: u32) -> Registration {

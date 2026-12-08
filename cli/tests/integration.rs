@@ -1853,6 +1853,83 @@ fn same_path_same_id_overrides_with_disjoint_bindings_stay_queryable_both_ways()
 }
 
 #[test]
+fn an_unreadable_cross_target_override_still_marks_its_stack_rule_overridden() {
+    let tmp = TempDir::new("unreadable-override");
+    let stack = tmp.path().join("stack");
+    write_file(
+        &stack.join("_cross_target/folder-structures/repo.toml"),
+        "name = \"repo\"\n[targets.rust-backend]\nstatus = \"active\"\n",
+    );
+    for id in ["a", "b"] {
+        write_file(
+            &stack.join(format!("_cross_target/design-rules/security/{id}.toml")),
+            &format!(
+                "[metadata]\nrule_id = \"stack-{id}\"\ncategory = \"security\"\nseverity = \"error\"\nversion = \"1.0.0\"\n\n[rule]\nname = \"Stack rule {id}\"\n"
+            ),
+        );
+    }
+    let app = tmp.path().join("app");
+    write_file(
+        &app.join(".code-generation-config/product/product.toml"),
+        "[targets]\nactive = [\"rust-backend\"]\n",
+    );
+    let override_path = app.join(
+        ".code-generation-config/product/overrides/_cross_target/design-rules/security/a.toml",
+    );
+    // One byte over the 2 MiB per-file cap.
+    let mut oversized = b"# ".to_vec();
+    oversized.resize(2 * 1024 * 1024 + 1, b'x');
+    let repo_path = app.display().to_string();
+
+    let mut session = McpSession::spawn(|cmd| {
+        cmd.env("HACHI_LOCAL_PATH", &stack);
+    });
+    for (label, bytes) in [
+        ("not UTF-8", b"rule_id = \"\xff\xfe\"\n".to_vec()),
+        ("over the size cap", oversized),
+    ] {
+        write_file(&override_path, "");
+        fs::write(&override_path, &bytes).expect("write override");
+        for args in [
+            json!({ "repo_path": repo_path }),
+            json!({ "repo_path": repo_path, "target": "_cross_target" }),
+        ] {
+            let list = tool_payload(&session.call("hachi_list_rules", args.clone()));
+            let rules = list["rules"].as_array().expect("rules");
+            let rule = |id: &str| {
+                rules
+                    .iter()
+                    .find(|rule| rule["rule_id"] == id)
+                    .unwrap_or_else(|| panic!("{label} {args}: no {id} in {list}"))
+            };
+            assert_eq!(rule("stack-a")["source"], "stack", "{label} {args}");
+            assert_eq!(
+                rule("stack-a")["has_product_override"],
+                true,
+                "{label} {args}: {list}"
+            );
+            assert_eq!(
+                rule("stack-b")["has_product_override"],
+                false,
+                "{label} {args}: {list}"
+            );
+        }
+    }
+    // A symlink in the override's place is still refused outright.
+    #[cfg(unix)]
+    {
+        let outside = tmp.path().join("outside.toml");
+        write_file(&outside, "[metadata]\nrule_id = \"stack-a\"\n");
+        fs::remove_file(&override_path).expect("remove override");
+        std::os::unix::fs::symlink(&outside, &override_path).expect("symlink");
+        let refused = session.call("hachi_list_rules", json!({ "repo_path": repo_path }));
+        assert_eq!(refused["result"]["isError"], true, "{refused}");
+        assert!(tool_text(&refused).contains("symlink"), "{refused}");
+    }
+    session.finish();
+}
+
+#[test]
 fn principles_array_exclusions_and_cross_target_product_overrides() {
     let tmp = TempDir::new("principle-exclusions");
     let stack_root = real_stack_root();

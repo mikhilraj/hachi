@@ -1,5 +1,5 @@
 use std::env;
-use std::fs;
+use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::Command;
@@ -14,7 +14,7 @@ use crate::error::{HachiError, Result};
 use crate::pin::{self, ResolutionMode, ResolvedStack};
 use crate::proc::{
     DEFAULT_TIMEOUT_SECS, ENV_GATE_TIMEOUT_SECS, ENV_GIT_TIMEOUT_SECS, MAX_OUTPUT_BYTES,
-    clear_git_repo_env, run_command_bounded, timeout_from_env,
+    clear_git_repo_env, hold_termination, run_command_bounded, timeout_from_env,
 };
 use crate::python::discover_python;
 
@@ -108,23 +108,23 @@ mod sealed_script_registry {
         }
     }
 
-    pub(super) fn register_script(path: &Path) {
-        register_into(&SEALED_SCRIPT_PATHS, path);
+    /// Register the sealed directory `dir` and the script copy `script` inside it for removal by
+    /// [`unlink_all`]. Neither needs to exist yet.
+    pub(super) fn register(dir: &Path, script: &Path) {
+        register_into(&SEALED_DIR_PATHS, dir);
+        register_into(&SEALED_SCRIPT_PATHS, script);
     }
 
-    pub(super) fn register_dir(path: &Path) {
-        register_into(&SEALED_DIR_PATHS, path);
+    /// Withdraw both registrations of [`register`].
+    pub(super) fn unregister(dir: &Path, script: &Path) {
+        unregister_from(&SEALED_SCRIPT_PATHS, script);
+        unregister_from(&SEALED_DIR_PATHS, dir);
     }
 
-    pub(super) fn unregister_script(path: &Path) {
-        unregister_from(&SEALED_SCRIPT_PATHS, path);
-    }
-
-    pub(super) fn unregister_dir(path: &Path) {
-        unregister_from(&SEALED_DIR_PATHS, path);
-    }
-
-    /// Unlink every sealed script copy that is still registered (async-signal-safe).
+    /// Unlink every registered script copy, then remove every registered directory, emptied by
+    /// that. Async-signal-safe: atomic swaps, `unlink` and `rmdir` only, without allocating or
+    /// freeing memory. A path that does not exist (not created yet, or already removed) only
+    /// makes its call fail with `ENOENT`, which is ignored like every other failure.
     pub(crate) unsafe fn unlink_all() {
         for slot in &SEALED_SCRIPT_PATHS {
             let ptr = slot.swap(std::ptr::null_mut(), Ordering::SeqCst);
@@ -204,15 +204,34 @@ impl SealedScript {
             std::process::id(),
             SEQ.fetch_add(1, Ordering::Relaxed)
         );
-        let private = temp_root()?.create_dir(&dir_name, true)?;
-        let sealed = Self {
-            shown,
-            dir: private.path().to_path_buf(),
-            path: private.path().join(name),
-        };
-        // From here on, dropping `sealed` removes the directory.
-        pin::make_private(&private)?;
-        let mut copy = private.create_file(name, true)?;
+        let temp = temp_root()?;
+        let dir = temp.path().join(&dir_name);
+        let path = dir.join(name);
+        // Both paths are registered for the termination handler before either exists, and every
+        // entry is created with the termination signals held off. A signal therefore never finds
+        // the directory or the copy on disk without its registration, nor a registered path
+        // that belongs to anyone else: an entry already at the name makes the creation fail, and
+        // both registrations are withdrawn before the signal is handled. Writing the bytes
+        // afterwards creates no entry, so it needs no holding off.
+        let (sealed, mut copy) = hold_termination(|| -> Result<(Self, File)> {
+            #[cfg(unix)]
+            sealed_script_registry::register(&dir, &path);
+            let private = match temp.create_dir(&dir_name, true) {
+                Ok(private) => private,
+                Err(err) => {
+                    #[cfg(unix)]
+                    sealed_script_registry::unregister(&dir, &path);
+                    return Err(err);
+                }
+            };
+            // From here on, dropping `sealed` removes the directory and then withdraws both
+            // registrations.
+            let sealed = Self { shown, dir, path };
+            pin::make_private(&private)?;
+            let copy = private.create_file(name, true)?;
+            Ok((sealed, copy))
+        })
+        .map_err(|e| HachiError::io(temp.path(), e))??;
         copy.write_all(&bytes)
             .and_then(|()| copy.flush())
             .and_then(|()| {
@@ -221,23 +240,21 @@ impl SealedScript {
                 copy.set_permissions(permissions)
             })
             .map_err(|e| HachiError::io(&sealed.path, e))?;
-        #[cfg(unix)]
-        {
-            sealed_script_registry::register_dir(&sealed.dir);
-            sealed_script_registry::register_script(&sealed.path);
-        }
         Ok((sealed, bytes))
     }
 }
 
 impl Drop for SealedScript {
     fn drop(&mut self) {
-        #[cfg(unix)]
-        {
-            sealed_script_registry::unregister_script(&self.path);
-            sealed_script_registry::unregister_dir(&self.dir);
-        }
-        let _ = remove_read_only_tree(&self.dir);
+        // Removed first and unregistered after, with the termination signals held off, so a
+        // signal never finds the directory on disk unregistered, nor a registered path that
+        // someone else may have created after the removal. If the handler has already begun
+        // ending this process, it removes both registered paths itself.
+        let _ = hold_termination(|| {
+            let _ = remove_read_only_tree(&self.dir);
+            #[cfg(unix)]
+            sealed_script_registry::unregister(&self.dir, &self.path);
+        });
     }
 }
 

@@ -854,8 +854,9 @@ fn render_manifest(pin: &HachiPin) -> Result<String> {
 /// works for an original that denies writing to everyone (mode `0444` or a `deny write` ACL
 /// entry), which is never written to. When that access control cannot be given to the
 /// replacement (for example a file owned by another user), nothing is replaced and the original
-/// stays exactly as it was. A new file is written to a temporary file beside it and renamed into
-/// place, so it gets the usual creation mode and inherited ACL.
+/// stays exactly as it was. A new file is written to a temporary file beside it and then moved to
+/// its name without replacing anything that appeared there meanwhile (see [`Dir::rename_new`]),
+/// so it gets the usual creation mode and inherited ACL.
 pub(crate) fn atomic_write_in(dir: &Dir, name: &str, bytes: &[u8]) -> Result<()> {
     atomic_copy_in(dir, name, &mut &*bytes)
 }
@@ -951,7 +952,8 @@ fn stage_and_replace(
 }
 
 /// Write the new entry `name` of `dir`, with what `source` holds, through a temporary file
-/// beside it and a rename.
+/// beside it that is then renamed to `name` without replacing anything there (see
+/// [`Dir::rename_new`]).
 fn write_new_in(dir: &Dir, name: &str, source: &mut dyn Read) -> Result<()> {
     let dest = dir.path().join(name);
     let tmp = temp_name("tmp");
@@ -963,11 +965,7 @@ fn write_new_in(dir: &Dir, name: &str, source: &mut dyn Read) -> Result<()> {
     };
     let renamed = written.and_then(|()| {
         dir.rename_new(&tmp, dir, name).map_err(|err| match err {
-            HachiError::AlreadyExists(_) => HachiError::AlreadyExists(format!(
-                "'{}' already exists (another writer published it first)",
-                dest.display()
-            )),
-            HachiError::Io { source, .. } if source.kind() == std::io::ErrorKind::AlreadyExists => {
+            HachiError::Io { source, .. } if source.kind() == io::ErrorKind::AlreadyExists => {
                 HachiError::AlreadyExists(format!(
                     "'{}' already exists (another writer published it first)",
                     dest.display()
@@ -1689,12 +1687,29 @@ mod tests {
             .rename_new(tmp, &held, "taken.toml")
             .expect_err("no clobber");
         assert!(
-            matches!(err, HachiError::Io { .. }) || matches!(err, HachiError::AlreadyExists(_)),
+            matches!(&err, HachiError::Io { source, .. } if source.kind() == io::ErrorKind::AlreadyExists),
             "{err}"
         );
         assert_eq!(
             fs::read_to_string(dir.join("taken.toml")).expect("read"),
             "existing"
+        );
+        // A new file whose name another writer took first is refused, never replaced, and its
+        // temporary file is removed.
+        let err = write_new_in(&held, "taken.toml", &mut &b"mine"[..]).expect_err("taken");
+        assert!(
+            matches!(&err, HachiError::AlreadyExists(message) if message.contains("another writer published it first")),
+            "{err}"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("taken.toml")).expect("read"),
+            "existing"
+        );
+        assert_eq!(entries(&dir), [tmp, "taken.toml"]);
+        write_new_in(&held, "free.toml", &mut &b"mine"[..]).expect("a free name");
+        assert_eq!(
+            fs::read_to_string(dir.join("free.toml")).expect("read"),
+            "mine"
         );
         let _ = held.remove_file(tmp);
         fs::remove_dir_all(&dir).expect("cleanup");
