@@ -30,7 +30,7 @@ lookup = "{c_prefix}_find_core_file checks each library file under its one exact
 link_core = "{c_prefix}_link_core(target) is the one way an executable links the library: target_link_libraries plus, on Windows, a POST_BUILD copy of the DLL beside the executable ($<TARGET_FILE_DIR:target>), because Windows has no RPATH and CTest starts executables from the build tree. The ABI tests and every example use it; test_header_cpp never links the library"
 missing_library = "message(FATAL_ERROR \"lib{project}_core not found in ...; run `just build-sdk-c`\")"
 tests = "one executable per tests/abi/test_*.c with its own main; test_header_cpp.cpp with the C++17 compiler, cxxflags.txt and, like every test, the sanitizer list; check_exports added with -DNM=${CMAKE_NM} -DDUMPBIN=${DUMPBIN} -DLIB=$<TARGET_FILE:{project}_core> -DSYSTEM=${CMAKE_SYSTEM_NAME}"
-data_dir = "a test that creates a core is listed in {C_PREFIX}_ABI_TESTS_WITH_DATA_DIR (test_core today). {c_prefix}_add_data_dir_fixture gives it its own absolute directory under {C_PREFIX}_TEST_DATA_ROOT, the build tree's test-data/. A root that already exists is checked before anything inside it is touched: a symbolic link fails configuration, and on Unix so does anything but a directory owned by the configuring user (id -u) with every owner bit and no group or other bit (POSIX find -user and -perm; a set-group-ID bit inherited from the parent is allowed), so a 0777 root left by a umask-000 shell, or another user's directory, stops configuration with its contents intact. Only then is the root removed and recreated with `mkdir -m 700` on Unix, so it is owner-only in one step whatever the umask, and configuration fails if the name was taken meanwhile; the setup script is written inside the root and set to owner read and write. A CTest setup fixture recreates the leaf before each run with file(REMOVE_RECURSE) and file(MAKE_DIRECTORY), then applies owner-only read, write and execute permissions on Unix with file(CHMOD). The root, the script and every leaf are therefore owner-controlled even under umask 000. The path reaches the test as {PROJECT}_DATA_DIR in its ENVIRONMENT property beside ASAN_OPTIONS. A clean checkout therefore passes with no variable set by the developer"
+data_dir = "a test that creates a core is listed in {C_PREFIX}_ABI_TESTS_WITH_DATA_DIR (test_core today). {c_prefix}_add_data_dir_fixture gives it its own absolute directory under {C_PREFIX}_TEST_DATA_ROOT, the build tree's test-data/. The build directory must be trusted: on Unix configuration fails before test-data is created or removed unless the build directory belongs to the configuring user and others cannot write to it (POSIX find -H -user and ! -perm -002; a group-writable or set-group-ID build directory passes, a 0777 one made under umask 000 does not), because another user who could write there could replace the test-data entry between the checks and their use. A root that already exists is checked before anything inside it is touched: a symbolic link fails configuration, and on Unix so does anything but a directory owned by the configuring user (id -u) with every owner bit and no group or other bit (POSIX find -user and -perm; a set-group-ID bit inherited from the parent is allowed), so a 0777 root left by a umask-000 shell, or another user's directory, stops configuration with its contents intact. The check runs when the root is a symbolic link, a directory, an entry EXISTS reports or any entry find -prune sees, never on EXISTS alone: EXISTS needs read permission, so another user's unreadable 0700 directory reads as absent while IS_DIRECTORY and find still see it. Only then is the root removed and recreated with `mkdir -m 700` on Unix, so it is owner-only in one step whatever the umask, and configuration fails if the name was taken meanwhile; the setup script is written inside the root and set to owner read and write. A CTest setup fixture recreates the leaf before each run with file(REMOVE_RECURSE) and file(MAKE_DIRECTORY), then applies owner-only read, write and execute permissions on Unix with file(CHMOD). The root, the script and every leaf are therefore owner-controlled even under umask 000. The path reaches the test as {PROJECT}_DATA_DIR in its ENVIRONMENT property beside ASAN_OPTIONS. A clean checkout therefore passes with no variable set by the developer"
 examples = "one executable per examples/{example}/main.c, built with -Werror in CI (the C jobs set {PROJECT}_C_WERROR) and linked with Threads::Threads for the host record's mutex. An example listed in {C_PREFIX}_DEVICE_FREE_EXAMPLES is also registered with CTest as example_{example}, with its own fresh data directory and the synthetic 64-zero {PROJECT}_DATABASE_KEY_HEX; an example that needs a device or a backend is built and never registered"
 dumpbin = "on Windows, find_program(DUMPBIN NAMES dumpbin llvm-readobj); the path is passed to check_exports as -DDUMPBIN=<path>, so the PE export table is read on the Windows lane only"
 targets = ["check-format: clang-format --dry-run -Werror over the hand-written C and C++ files (c/tests, c/examples, and c/src + c/fuzz when admitted; never the generated c/include/{project}_core.h)", "format: clang-format -i over the same hand-written files", "tidy: clang-tidy over the concrete C files when c/src exists, at the major pinned in versions.txt"]
@@ -85,8 +85,7 @@ use_comment_structure = true
 # Complete example
 # ============================================================
 [examples]
-output_example = '''#
-# CMakeLists.txt
+output_example = '''# CMakeLists.txt
 #
 # Builds the verification and the examples of the C ABI against the already-built library. It does
 # not build lib{project}_core: just build-sdk-c fills c/lib/ from the sdk, and configuration fails
@@ -157,7 +156,10 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/toolchain/{c_prefix}_flags.cmake)
 enable_testing()
 
 function({c_prefix}_read_version_pin out_var pin_key)
-    file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/toolchain/versions.txt" version_lines)
+    set(versions_file "${CMAKE_CURRENT_SOURCE_DIR}/toolchain/versions.txt")
+    # A configure dependency, like every flag list, so an edited pin reconfigures the next build.
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${versions_file}")
+    file(STRINGS "${versions_file}" version_lines)
     foreach(line IN LISTS version_lines)
         string(STRIP "${line}" line)
         if(line MATCHES "^${pin_key}=([0-9]+)$")
@@ -259,7 +261,10 @@ endfunction()
 
 # Each test or example that creates a core gets its own absolute, app-private {PROJECT}_DATA_DIR,
 # and each fuzz harness its writable corpus, under one test-data root that only the owner enters.
-# A root left by an earlier configure is checked before anything inside it is touched: a symbolic
+# The build directory must be trusted: on Unix it must belong to this user and must not be
+# writable by others, or another user could replace the test-data entry after the checks below;
+# a group-writable or set-group-ID build directory passes. A root left by an earlier configure is
+# checked before anything inside it is touched, also when this user cannot read it: a symbolic
 # link fails, and on Unix so does anything but a directory this user owns with no group or other
 # permission bit, so a 0777 root or another user's entry stops configuration with its contents
 # intact. Only then is the root replaced: on Unix `mkdir -m 700` creates it owner-only in one
@@ -271,11 +276,37 @@ if(IS_SYMLINK "${{C_PREFIX}_TEST_DATA_ROOT}")
     message(FATAL_ERROR "${{C_PREFIX}_TEST_DATA_ROOT} is a symbolic link; nothing was removed. "
         "Check it, delete it and configure again")
 endif()
-if(UNIX AND EXISTS "${{C_PREFIX}_TEST_DATA_ROOT}")
+if(UNIX)
     execute_process(COMMAND id -u
         OUTPUT_VARIABLE {c_prefix}_uid
         OUTPUT_STRIP_TRAILING_WHITESPACE
     )
+    # POSIX find -H reads through a linked build directory and prints it only when this user owns
+    # it and others cannot write to it.
+    execute_process(
+        COMMAND find -H "${CMAKE_CURRENT_BINARY_DIR}" -prune -type d -user "${{c_prefix}_uid}"
+                ! -perm -002
+        OUTPUT_VARIABLE {c_prefix}_build_dir_checked
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+    )
+    if(NOT {c_prefix}_build_dir_checked STREQUAL "${CMAKE_CURRENT_BINARY_DIR}")
+        message(FATAL_ERROR
+            "${CMAKE_CURRENT_BINARY_DIR} is writable by other users or not owned by this user; "
+            "test-data was neither created nor removed. Configure into a build directory you "
+            "own that others cannot write, such as one made with mkdir -m 755")
+    endif()
+    # EXISTS needs read permission, so another user's 0700 directory reads as absent; find -prune
+    # sees every entry without entering it.
+    execute_process(COMMAND find "${{C_PREFIX}_TEST_DATA_ROOT}" -prune
+        OUTPUT_VARIABLE {c_prefix}_data_root_entry
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET
+    )
+endif()
+if(UNIX AND (IS_SYMLINK "${{C_PREFIX}_TEST_DATA_ROOT}"
+        OR IS_DIRECTORY "${{C_PREFIX}_TEST_DATA_ROOT}"
+        OR EXISTS "${{C_PREFIX}_TEST_DATA_ROOT}"
+        OR {c_prefix}_data_root_entry STREQUAL "${{C_PREFIX}_TEST_DATA_ROOT}"))
     # POSIX find prints the root only when it is a directory this user owns with every owner bit
     # and no group or other bit; a set-group-ID bit inherited from the parent is allowed.
     execute_process(
@@ -484,7 +515,9 @@ if({C_PREFIX}_FUZZ)
     add_library({c_prefix}_native_fuzz STATIC)
     target_sources({c_prefix}_native_fuzz PRIVATE ${{C_PREFIX}_NATIVE_SOURCES})
     target_include_directories({c_prefix}_native_fuzz PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
-    target_link_libraries({c_prefix}_native_fuzz PUBLIC m)
+    if(NOT MSVC)
+        target_link_libraries({c_prefix}_native_fuzz PUBLIC m)
+    endif()
     {c_prefix}_apply_c_flags({c_prefix}_native_fuzz)
     foreach(flag IN LISTS {C_PREFIX}_CFLAGS_FUZZ)
         target_compile_options({c_prefix}_native_fuzz PRIVATE "$<$<COMPILE_LANGUAGE:C>:${flag}>")
@@ -641,7 +674,8 @@ check = """
 ✅ {C_PREFIX}_SANITIZE accepts only the preset or the empty string and fails configuration otherwise?
 ✅ On Windows the DLL is staged beside every executable that links the library?
 ✅ test_core gets a fresh {PROJECT}_DATA_DIR through a CTest fixture and the ENVIRONMENT property?
-✅ A test-data root that already exists is checked before anything in it is removed, and a symbolic link, another user's directory or one with any group or other bit (a 0777 root) fails configuration with its contents intact?
+✅ On Unix, does configuration fail before test-data is touched when the build directory belongs to another user or others can write to it (a 0777 one made under umask 000), while this user's 0755, 0775 or set-group-ID build directory passes?
+✅ A test-data root that already exists is checked before anything in it is removed, also one this user cannot read (the gate is IS_SYMLINK, IS_DIRECTORY, EXISTS or find -prune, never EXISTS alone), and a symbolic link, another user's directory or one with any group or other bit (a 0777 root) fails configuration with its contents intact?
 ✅ The test-data root is created with mkdir -m 700, the setup script lives inside it, and each leaf is recreated owner-only, so under umask 000 none of the three is group- or world-writable?
 ✅ The library is accepted only under its exact file name, with EXISTS and NOT IS_DIRECTORY and never find_library (the platform shared-library file off Windows, the .dll on Windows, {project}_core.dll.lib on MSVC), so a lone static archive, lib{project}_core.a or liblib{project}_core.dylib.a, fails configuration?
 ✅ Every example is built; the device-free ones are registered with their synthetic fixtures?

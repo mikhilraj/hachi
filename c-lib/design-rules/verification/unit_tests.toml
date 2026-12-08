@@ -55,6 +55,7 @@ code = "still deferred to the first hot-path admission: c/src/, shared-native-in
 one_per_unit = "one c/tests/{feature}/test_{unit}.c per unit of c/src/{feature}/; a unit with two concerns is split before it gets two tests"
 name = "test_{unit}.c, exactly the unit's name; a test that spans units is not a unit test"
 executable = "one file is one executable: its own main, the harness's {C_PREFIX}_RUN per static test function and {C_PREFIX}_TEST_EXIT() as the return"
+storage_precondition = "a test that copies state_size() bytes into a fixed stack buffer checks first, in main, that state_size() fits that buffer and state_align() is at most _Alignof(max_align_t), asserting both; when either fails main returns {C_PREFIX}_TEST_EXIT() before any test runs, so the regression is reported and no test overruns its own storage"
 registration = "c/CMakeLists.txt adds one executable per test file, links {c_prefix}_native and {c_prefix}_test_support, and registers it with add_test"
 sanitizers = "the executable runs with {C_PREFIX}_SANITIZE=address,undefined and -fno-sanitize-recover=all; leak detection stays on for feature tests"
 
@@ -88,7 +89,7 @@ justification = "the test file block's @par Test Scope says which set the data f
 [vectors.tolerance]
 when = "the data flow calls a platform-approximate <math.h> function (sinf, cosf, expf, logf, powf, tanhf, ...) or performs an operation whose result is not bit-reproducible across the supported platforms"
 macro = "{C_PREFIX}_ASSERT_NEAR_F32(expected, actual, tolerance), added to the harness at the first admission"
-documented_at = "the tolerance is written in the @par Performance or @par Algorithm block of the function under test, with its unit (absolute, relative or ULP), its value and the reason it is large enough for every supported platform"
+documented_at = "the tolerance is written in the @par Performance or @par Algorithm block of the function under test as an absolute bound in the result's unit, with its value and the reason it is large enough for every supported platform. A budget stated as a relative error or in ULPs is converted there to the absolute value it allows at the vector's expected result, and the conversion is shown (1 ULP of 0.25f is 2^-25, about 2.98e-8f); that absolute value is the third argument at the call"
 not_a_pass = "a tolerance is not a way to make a failing vector pass: a value outside it is a bug in the unit or in the vector, and either one is fixed"
 
 # ============================================================
@@ -118,7 +119,7 @@ no_pii = "a vector carries no credential, no key, no token and no user content; 
 
 [harness_extras]
 mem_eq = "{C_PREFIX}_ASSERT_MEM_EQ(expected, actual, len): byte comparison with a file:line report; it does not stop the executable"
-near_f32 = "{C_PREFIX}_ASSERT_NEAR_F32(expected, actual, tolerance): an absolute difference check with a file:line report; the tolerance is the third argument, never a compile-time constant"
+near_f32 = "{C_PREFIX}_ASSERT_NEAR_F32(expected, actual, tolerance): an absolute difference check, |actual - expected| <= tolerance, with a file:line report; the tolerance is the third argument, an absolute value in the result's unit and never a compile-time constant. A relative fraction or a ULP count is never passed as is (a one-ULP budget passed as 1 would accept any error up to 1.0f): it is converted to the absolute tolerance first, as [vectors.tolerance] documented_at says"
 
 # ============================================================
 # QUICK CHECK
@@ -132,7 +133,8 @@ check = """
 ✅ every status the unit can return is asserted, INVALID_ARGUMENT and OVERFLOW and BUFFER_TOO_SMALL included
 ✅ every bounds refusal asserted, with the out buffer still 0xAA on refusal
 ✅ the two-call protocol asserted on both calls, with the required and written lengths
-✅ a platform-approximate function uses _ASSERT_NEAR_F32 with a documented tolerance
+✅ a platform-approximate function uses _ASSERT_NEAR_F32 with a documented absolute tolerance (a relative or ULP budget converted first)
+✅ main checks the state storage first and returns {C_PREFIX}_TEST_EXIT() before any test when it does not fit
 ✅ a deterministic table or polynomial, or a synthetic vector from a documented script
 ❌ a test that includes or compiles a production unit
 ❌ a tolerance chosen to make a failing value pass, or a recording used as a vector
@@ -164,8 +166,8 @@ code = '''
  *
  * Created_on: 5th-Nov-2026
  * Created_by: Rusty
- * Updated_on: N/A
- * Updated_by: N/A
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
  * Reviewed_by: Tech Lead
  * Review_date: N/A
  * Domain_expert: Product Owner
@@ -175,6 +177,7 @@ code = '''
 
 #include "{c_prefix}_test.h"
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <string.h>
 
@@ -184,6 +187,14 @@ code = '''
 static const float frame_in[4] = {0.5f, -0.25f, 1.0f, 0.0f};
 static const float frame_copy[4] = {0.5f, -0.25f, 1.0f, 0.0f};
 
+static bool state_storage_fits(void) {
+    const bool fits = {c_prefix}_native_{feature}_state_size() <= {C_PREFIX}_TEST_STATE_BYTES &&
+                      {c_prefix}_native_{feature}_state_align() <= _Alignof(max_align_t);
+
+    {C_PREFIX}_ASSERT_TRUE(fits);
+    return fits;
+}
+
 static void test_protocol_refusals_and_copy(void) {
     _Alignas(max_align_t) uint8_t state[{C_PREFIX}_TEST_STATE_BYTES];
     float output[4];
@@ -191,8 +202,6 @@ static void test_protocol_refusals_and_copy(void) {
     {c_prefix}_native_f32_span_t ask = {NULL, 0U};
     {c_prefix}_native_f32_span_t out = {output, 4U};
 
-    {C_PREFIX}_ASSERT_TRUE({c_prefix}_native_{feature}_state_size() <= sizeof state);
-    {C_PREFIX}_ASSERT_TRUE({c_prefix}_native_{feature}_state_align() <= _Alignof(max_align_t));
     {c_prefix}_native_{feature}_state_init(state);
 
     // Call 1 asks for the required sample count; a {NULL, 0} span writes no byte.
@@ -214,6 +223,7 @@ static void test_protocol_refusals_and_copy(void) {
                              {c_prefix}_native_{feature}_spectrum(
                                  state, frame_in, 4096U,   // above the feature's documented max
                                  &out));
+    {C_PREFIX}_ASSERT_EQ_SIZE(4U, out.len);   // refused before the capacity check: len untouched
     {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_NATIVE_STATUS_INVALID_ARGUMENT,
                              {c_prefix}_native_{feature}_spectrum(state, NULL, 1U, &out));
     {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_NATIVE_STATUS_INVALID_ARGUMENT,
@@ -236,6 +246,11 @@ static void test_softness_tolerance(void) {
 }
 
 int main(void) {
+    // Both tests copy state_size() bytes into a {C_PREFIX}_TEST_STATE_BYTES stack block, so a block
+    // that does not fit ends the run before either test can overrun it.
+    if (!state_storage_fits()) {
+        return {C_PREFIX}_TEST_EXIT();
+    }
     {C_PREFIX}_RUN(test_protocol_refusals_and_copy);
     {C_PREFIX}_RUN(test_softness_tolerance);
     return {C_PREFIX}_TEST_EXIT();

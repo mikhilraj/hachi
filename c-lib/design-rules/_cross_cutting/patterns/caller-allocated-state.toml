@@ -82,6 +82,7 @@ call_2 = "pass out->ptr and out->len >= the required length: the function writes
 too_small = "a call whose out->len is smaller than the required length returns BUFFER_TOO_SMALL, writes the required length to out->len and changes nothing else: no value at out->ptr is written and the state does not advance"
 null_handle = "out == NULL is INVALID_ARGUMENT; out->ptr == NULL with out->len != 0 is INVALID_ARGUMENT; out->ptr == NULL with out->len == 0 is call 1"
 required_length = "the required length is the same value on both calls and is computed from validated inputs before any write"
+limits_first = "an input length over its documented limit is INVALID_ARGUMENT before the capacity check, so an invalid length never reaches out->len: the refusal leaves out->len, the bytes at out->ptr and the state as the caller left them, and the test of the limit expects exactly that"
 no_partial = "there is no partial write and no 'written so far' out: the second call either fits or refuses"
 abi = "the public ABI never uses this protocol: a Rust-owned {c_prefix}_buf_t carries variable-length output there (patterns/out-parameter.toml)"
 
@@ -102,6 +103,7 @@ check = """
 ✅ the second call writes the values and sets out->len to the written length on OK
 ✅ an out->len that is too small writes the required length and changes nothing
 ✅ out == NULL and out->ptr == NULL with out->len != 0 are INVALID_ARGUMENT
+✅ an input length over its limit is INVALID_ARGUMENT before the capacity check, with out->len untouched
 ❌ malloc, calloc, realloc, free, alloca or a VLA in a native unit
 ❌ a static state instance or a cached caller pointer
 ❌ `(state_t *)state` followed by a field access: the block is bytes, whatever its alignment
@@ -130,8 +132,8 @@ code = '''
  *
  * Created_on: 5th-Nov-2026
  * Created_by: Rusty
- * Updated_on: N/A
- * Updated_by: N/A
+ * Updated_on: 8th-Dec-2026
+ * Updated_by: Rusty
  * Reviewed_by: Tech Lead
  * Review_date: N/A
  * Domain_expert: Product Owner
@@ -152,7 +154,12 @@ size_t {c_prefix}_native_{feature}_state_align(void);
 void {c_prefix}_native_{feature}_state_init(void *state);
 void {c_prefix}_native_{feature}_state_reset(void *state);
 
-/** @brief Writes frame_len floats into out; two-call sizing, see the rule. */
+/**
+ * @brief Writes frame_len floats into out; two-call sizing, see the rule.
+ *
+ * frame_len is at most {C_PREFIX}_NATIVE_{FEATURE}_MAX_FRAME_SAMPLES; a longer frame is refused
+ * with INVALID_ARGUMENT before the sizing check and leaves out->len untouched.
+ */
 {C_PREFIX}_NATIVE_NODISCARD {c_prefix}_native_status_t {c_prefix}_native_{feature}_spectrum(
     void *state, const float *frame, size_t frame_len,
     {c_prefix}_native_f32_span_t *out);
@@ -161,6 +168,8 @@ void {c_prefix}_native_{feature}_state_reset(void *state);
 
 /* ✅ c/src/{feature}/{c_prefix}_native_{feature}_state.c: layout private to the feature. */
 #include "{feature}/{c_prefix}_native_{feature}.h"
+
+#include "{feature}/{c_prefix}_native_{feature}_constants.h"
 
 #include "common/{c_prefix}_native_checked.h"
 #include "common/{c_prefix}_native_status.h"
@@ -207,6 +216,10 @@ void {c_prefix}_native_{feature}_state_reset(void *state) {
         return {C_PREFIX}_NATIVE_STATUS_INVALID_ARGUMENT;
     }
     if (out->ptr == NULL && out->len != 0U) {
+        return {C_PREFIX}_NATIVE_STATUS_INVALID_ARGUMENT;
+    }
+    // A frame over the limit is refused before the capacity check and leaves out->len untouched.
+    if (frame_len > (size_t){C_PREFIX}_NATIVE_{FEATURE}_MAX_FRAME_SAMPLES) {
         return {C_PREFIX}_NATIVE_STATUS_INVALID_ARGUMENT;
     }
     if (out->ptr == NULL || out->len < frame_len) {
