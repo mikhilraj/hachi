@@ -408,12 +408,7 @@ struct NotificationRouterTests {
     /// The SDK's own hold-ready request, built with the channels `ConfigPhase` derives, routes
     /// back to the hold it names.
     @Test func holdReadyRequestRoundTripsToItsHold() async throws {
-        let directory = FileManager.default.temporaryDirectory
-            .appending(path: UUID().uuidString, directoryHint: .isDirectory)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        var initial = try BootstrapContext.initial(config: deskConfig())
-        initial.dataDirectory = directory
-        let channels = try #require(try await ConfigPhase().run(initial).configuredChannels)
+        let channels = try await notificationTestChannels()
         let holdId = try HoldId(validating: "hold-42")
 
         let request = try #require(
@@ -422,7 +417,95 @@ struct NotificationRouterTests {
         let destination = try NotificationRouter().destination(from: request.content.userInfo)
 
         #expect(destination == .hold(id: holdId))
-        #expect(request.identifier == "hold-\(holdId.rawValue)")
+        let prefix = LendingInfrastructureConstants.requestIdentifierPrefix
+        #expect(request.identifier == "\(prefix)hold-\(holdId.rawValue)")
+    }
+
+    /// Generic loan, hold and fine requests keep their raw payload IDs and route by surface.
+    @Test func requestFactoryRequestsRoundTripForEveryIdSurface() async throws {
+        let channels = try await notificationTestChannels()
+        let loan = NotificationRequestFactory.make(
+            id: "LN-1042", idKey: channels.extraLoanId,
+            surface: NotificationIdentifiers.surfaceLoans,
+            category: channels.renewalCategory, config: channels
+        )
+        let hold = NotificationRequestFactory.make(
+            id: "HD-42", idKey: channels.extraHoldId,
+            surface: NotificationIdentifiers.surfaceHolds,
+            category: channels.holdCategory, config: channels
+        )
+        let fine = NotificationRequestFactory.make(
+            id: "FN-77", idKey: channels.extraFineId,
+            surface: NotificationIdentifiers.surfaceFines,
+            category: LendingInfrastructureConstants.fineCategory, config: channels
+        )
+        let requests = [loan, hold, fine]
+
+        let destinations = try requests.map {
+            try NotificationRouter().destination(from: $0.content.userInfo)
+        }
+
+        let prefix = LendingInfrastructureConstants.requestIdentifierPrefix
+        #expect(requests.allSatisfy { $0.identifier.hasPrefix(prefix) })
+        #expect(destinations == [
+            .loan(id: try LoanId(validating: "LN-1042")),
+            .hold(id: try HoldId(validating: "HD-42")),
+            .fine(id: try FineId(validating: "FN-77")),
+        ])
+    }
+
+    /// Renewal, hold-ready and fine requests from the lending factory all route to their own ID.
+    @Test func loanNotificationRequestsRoundTripForEverySurface() async throws {
+        let channels = try await notificationTestChannels()
+        let loanId = try LoanId(validating: "LN-1042")
+        let holdId = try HoldId(validating: "HD-42")
+        let fineId = try FineId(validating: "FN-77")
+        let renewal = try LoanNotificationFactory.makeRenewal(
+            loanId: loanId, dueOn: CalendarDay(2026, 10, 31),
+            surface: NotificationIdentifiers.surfaceLoans, config: channels
+        )
+        let hold = try #require(
+            LoanNotificationFactory.makeHoldReady(holdId: holdId, count: 1, config: channels)
+        )
+        let fine = LoanNotificationFactory.makeFine(
+            fineId: fineId, surface: NotificationIdentifiers.surfaceFines, config: channels
+        )
+        let requests = [renewal, hold, fine]
+
+        let destinations = try requests.map {
+            try NotificationRouter().destination(from: $0.content.userInfo)
+        }
+
+        let prefix = LendingInfrastructureConstants.requestIdentifierPrefix
+        #expect(renewal.identifier == "\(prefix)renewal-LN-1042")
+        #expect(hold.identifier == "\(prefix)hold-HD-42")
+        #expect(fine.identifier == "\(prefix)FN-77")
+        #expect(destinations == [.loan(id: loanId), .hold(id: holdId), .fine(id: fineId)])
+    }
+
+    /// The adapter's scheduled renewal uses the same prefixed identifier and routes to its loan.
+    @Test func scheduledRenewalRoundTripsToItsLoan() async throws {
+        let channels = try await notificationTestChannels()
+        let center = RoutingNotificationCenter()
+        let adapter = UnUserNotificationAdapter(center: center, config: channels)
+        let loanId = try LoanId(validating: "LN-1042")
+
+        let result = try await adapter.scheduleRenewalReminder(
+            for: loanId, dueOn: CalendarDay(2026, 10, 31)
+        )
+        guard case .success = result else {
+            Issue.record("expected a scheduled reminder, got \(result)")
+            return
+        }
+        let requests = await center.requests
+        let request = try #require(requests.first)
+        let userInfo = request.userInfo.reduce(into: [AnyHashable: Any]()) {
+            $0[$1.key] = $1.value
+        }
+
+        let prefix = LendingInfrastructureConstants.requestIdentifierPrefix
+        #expect(request.identifier == "\(prefix)renewal-LN-1042")
+        #expect(try NotificationRouter().destination(from: userInfo) == .loan(id: loanId))
     }
 
     @Test func holdNotificationRoutesToTheShelf() throws {
@@ -457,6 +540,27 @@ struct NotificationRouterTests {
         )) {
             _ = try NotificationRouter().destination(from: userInfo)
         }
+    }
+}
+
+/// Builds the production notification config over a disposable directory.
+private func notificationTestChannels() async throws -> NotificationChannelConfig {
+    let directory = FileManager.default.temporaryDirectory
+        .appending(path: UUID().uuidString, directoryHint: .isDirectory)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    var initial = try BootstrapContext.initial(config: deskConfig())
+    initial.dataDirectory = directory
+    return try #require(try await ConfigPhase().run(initial).configuredChannels)
+}
+
+/// Records adapter requests in memory; no platform center or timing delay is involved.
+private actor RoutingNotificationCenter: NotificationCenterClient {
+    private(set) var requests: [ReminderNotification] = []
+
+    func requestAuthorization(options: UNAuthorizationOptions) async throws -> Bool { true }
+
+    func add(_ request: ReminderNotification) async throws {
+        requests.append(request)
     }
 }
 '''
