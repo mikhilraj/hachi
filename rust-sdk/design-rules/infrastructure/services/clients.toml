@@ -19,7 +19,9 @@ description = """
 The SDK has one HTTP client and one WebSocket client, both in shared-gateway-infrastructure.
 HttpsBackendClient wraps shared_http_infrastructure's reqwest builder with the base URL, the timeouts and gzip;
 it retries every idempotency-keyed call with jittered backoff on 429, 503 and connection loss,
-always with the same Idempotency-Key, under MAX_ATTEMPTS and RETRY_BUDGET_MS. BackendWsClient
+always with the same Idempotency-Key, under MAX_ATTEMPTS and RETRY_BUDGET_MS, except the five
+credential-response routes and every device-authorization token poll, which are never resent
+under the same key ([retry] below). BackendWsClient
 wraps shared_websocket_infrastructure's tokio-tungstenite stream with reconnect, the ping interval and the idle
 close. `HttpsBackendClient` is the one holder of the device token: an in-memory `Secret<String>`
 built from `DeviceToken::as_str()` plus the `DeviceTokenRepository` port. It owns the token's
@@ -67,6 +69,21 @@ least Retry-After, or gives up at once with Rejected { code, retry_after_s } whe
 exceed the remaining budget. A final 429 is that Rejected answer with its own response's code,
 never an earlier attempt's, and a final 503 or transport failure is Unavailable. 401 and 426 are
 never retried; a call without an idempotency key is not retried.
+
+Two kinds of POST are never resent under the same key (wire-contract.toml [idempotency]
+credential_responses and retries). The five credential-response routes keep no response body on
+the backend: PATH_SESSION_COMPANION_TOKENS and PATH_DEVICE_AUTHORIZATIONS mint a credential, and
+PATH_SESSION_VERIFY (the OTP verify), PATH_SESSION_COMPANION (the companion exchange) and the
+consuming poll of PATH_DEVICE_AUTHORIZATION_TOKEN open a session. A repeat with the same key and
+body answers 409 IDEMPOTENCY_CONFLICT with no stored body and no credential, so after a timeout,
+a lost connection or a 5xx with no parsed body the client returns the failure and never resends:
+the caller recovers with a fresh key (a new companion token, a new authorization, or the host's
+next OTP or companion submission, which answers 401 when the lost attempt already spent it).
+Every PATH_DEVICE_AUTHORIZATION_TOKEN poll, pending or consuming, mints its own fresh
+Idempotency-Key and is never resent under it, a 429 or 503 included: when a poll's answer is
+lost, the next scheduled poll, no sooner than DEVICE_AUTHORIZATION_INTERVAL_SECONDS later (and a
+429's Retry-After), either succeeds or answers 401 UNAUTHENTICATED, and the core discards
+device_code and watch_secret and restarts the flow with a new PATH_DEVICE_AUTHORIZATIONS call.
 """
 auth = "The token is one in-memory Secret<String> owned by HttpsBackendClient, built from DeviceToken::as_str(), plus the DeviceTokenRepository port it writes and clears through. install_token(DeviceToken) writes the persisted row first and then the in-memory Secret; forget_token() clears the in-memory Secret and the persisted row. Both run under one write lock (an async Mutex held across the store await) and each advances the credential generation, so an install and a clear never interleave. Every authenticated request takes the Authorization value together with that generation from authorization(). The SessionGateway adapter calls install_token after a successful PATH_SESSION_VERIFY; only a 401 on an authenticated route calls on_unauthorized(generation), which forgets the token only while the credential that request carried is still the active one (a late 401 never clears a newer install) and returns GatewayError::Unauthenticated, while a 401 on PATH_SESSION_VERIFY is CodeRefused and the other unauthenticated routes clear nothing. HttpsBackendClient implements the gateway-domain TokenForgetter trait, so the wipe handler depends on that port, not on the concrete client. A failing forget_token during that 401 still returns Unauthenticated and logs the store failure with allow-listed fields only; it never becomes Unavailable. No adapter clears anything. PATH_SESSION_VERIFY sends no token, so a 401 is GatewayError::CodeRefused (registry code UNAUTHENTICATED) and the host asks for the code again or starts a new login, never re-runs login by itself"
 update = "One 426 fallthrough everywhere: APP_UPDATE_REQUIRED -> GatewayError::UpdateRequired, anything else -> GatewayError::ProtocolMismatch; the minimum app version comes from the handshake, not from the error body"
@@ -95,6 +112,11 @@ check = """
 ✅ Are the token, correlation, device, app-version and idempotency headers set where the wire contract says?
 ✅ Does the client retry every idempotency-keyed call on 429, 503 and connection loss with
    jittered backoff, the same key, MAX_ATTEMPTS and RETRY_BUDGET_MS?
+✅ Are the five credential-response routes (companion-token mint, device-authorization start,
+   OTP verify, companion exchange, the consuming token poll) never resent under the same key, a
+   repeat being 409 IDEMPOTENCY_CONFLICT with no stored body, and recovered with a fresh key?
+✅ Does every PATH_DEVICE_AUTHORIZATION_TOKEN poll carry a fresh key that is never resent, so a
+   lost answer is followed by the next scheduled poll, which succeeds or gets 401 and restarts?
 ✅ Does a 429 wait at least Retry-After, and does a final 429 return RATE_LIMITED with
    retry_after_s while a final 503 or connection loss returns Unavailable?
 ✅ Does an unregistered body code, or one registered for another HTTP status, become
@@ -594,7 +616,12 @@ direct = "❌ use reqwest::Client -> ✅ shared_http_infrastructure::reqwest::Cl
 second = "❌ a second client for the chat route -> ✅ one HttpsBackendClient and one BackendWsClient"
 retry_post = """
 ❌ a retry loop around a GET, or a retry of 401/426
-✅ retry only an idempotency-keyed call, under MAX_ATTEMPTS, with the same key
+❌ resending PATH_SESSION_VERIFY, PATH_SESSION_COMPANION, PATH_SESSION_COMPANION_TOKENS,
+   PATH_DEVICE_AUTHORIZATIONS or a PATH_DEVICE_AUTHORIZATION_TOKEN poll under the same key
+   (409 IDEMPOTENCY_CONFLICT, no stored body)
+✅ retry only an idempotency-keyed call, under MAX_ATTEMPTS, with the same key; a
+   credential-response route is resubmitted, re-minted or restarted with a fresh key, and every
+   token poll carries a fresh key
 """
 query_token = "❌ ws://host/stream?token=.. -> ✅ Authorization on the upgrade request"
 log_body = "❌ tracing::debug!(body = %response.text()) -> ✅ status, code and correlation id only"

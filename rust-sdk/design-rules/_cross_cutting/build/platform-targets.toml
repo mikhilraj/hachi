@@ -26,6 +26,12 @@ L-107, D27).
 `just export-bindings`, `just export-header`, `just build-sdk-c` and `just build-wasm-redactor` are the other user-facing
 names; each is one line over `cargo xtask` or `cargo build`, and each xtask subcommand carries its
 recipe's name (`_cross_target` section 4.5, `repo.toml [justfile_recipes]`; decision 23).
+
+Every shippable build of the core (`just build-sdk-android`, `just build-sdk-c`, `just
+build-sdk-ios` and so both `-release` recipes) runs `just check-release-cfg` for its triples
+before its first cargo build, and every cargo build of the core, the two `-local` recipes
+included, runs under `env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS`
+(`repo.toml [justfile_recipes.by_workspace.check-release-cfg]`).
 """
 
 # ============================================================
@@ -34,7 +40,9 @@ recipe's name (`_cross_target` section 4.5, `repo.toml [justfile_recipes]`; deci
 
 [targets.android]
 recipe = "just build-sdk-android"
-command = """cd sdk && env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS \
+command = """just check-release-cfg sdk \
+"aarch64-linux-android armv7-linux-androideabi x86_64-linux-android" && \
+cd sdk && env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS \
 CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=false \
 cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -P 30 \
 -o ../android/sdk/shared/ffi/infrastructure/src/main/jniLibs \
@@ -54,7 +62,11 @@ not pass `--features cabi`: the Android host uses UniFFI only (feature-flags). I
 `CARGO_ENCODED_RUSTFLAGS` with `env -u` (a `-Cdebug-assertions` in either outranks the profile;
 unset, not emptied, so the rustflags of `sdk/.cargo/config.toml` still apply): no value inherited
 from the caller's environment turns debug assertions on in the shipped core, which must refuse
-`Environment::Local`. Only `build-sdk-android-local` turns them on.
+`Environment::Local`. Before any core is built it runs `just check-release-cfg` for the three
+Android triples ([recipes.check-release-cfg]), which fails the recipe when any other flag source
+would turn debug assertions on. Only `build-sdk-android-local` turns them on, and it too runs
+under `env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS`, so an inherited `-Cdebug-assertions=off`
+cannot build a core that refuses `Environment::Local`.
 """
 degradation = """
 A capability a device still cannot serve degrades to tree-only observation: the host's
@@ -66,7 +78,8 @@ why_no_64_only = """
 number for every ABI so the 32-bit build cannot hide behind the 64-bit one.
 """
 local_recipe = "just build-sdk-android-local"
-local_command = """cd sdk && CARGO_TARGET_DIR=target/local CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true \
+local_command = """cd sdk && env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS \
+CARGO_TARGET_DIR=target/local CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true \
 cargo ndk -t arm64-v8a -P 30 -o ../android/sdk/shared/ffi/infrastructure/src/debug/jniLibs \
 build --release -p {project}-core"""
 local_output = "android/sdk/shared/ffi/infrastructure/src/debug/jniLibs/arm64-v8a/lib{project}_core.so (debug build type only; never packaged in release; repo.toml [justfile_recipes.by_workspace.build-sdk-android-local])"
@@ -120,9 +133,23 @@ triples and the two darwin triples, merges the simulator pair and the darwin pai
 wraps three slices into one {Project}Core.xcframework (S-5, S-19, S-26). Each of the five cargo
 builds runs as `env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS ... cargo build -p {project}-core
 --release --target <triple>` with `CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=false`, like
-build-sdk-android; build-sdk-ios-local is the one iOS build that turns debug assertions on
-(`repo.toml [justfile_recipes.by_workspace.build-sdk-ios]`). `--language swift` is the
-export-bindings-swift recipe.
+build-sdk-android, and before it takes the core-install lock the recipe runs `just
+check-release-cfg sdk` for the five triples ([recipes.check-release-cfg]).
+build-sdk-ios-local is the one iOS build that turns debug assertions on; each of its cargo
+builds also runs under `env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS`
+(`repo.toml [justfile_recipes.by_workspace.build-sdk-ios]` and `[...build-sdk-ios-local]`).
+`--language swift` is the export-bindings-swift recipe.
+"""
+local_recipe = "just build-sdk-ios-local"
+local_command = """cd sdk && export CARGO_TARGET_DIR=target/local CMAKE_POLICY_VERSION_MINIMUM=3.5 \
+IPHONEOS_DEPLOYMENT_TARGET=17.0 CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true && \
+env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS \
+cargo build -p {project}-core --release --target <triple>"""
+local_targets = ["aarch64-apple-ios", "aarch64-apple-ios-sim", "x86_64-apple-ios"]
+local_note = """
+The cargo step of `just build-sdk-ios-local`, once per local target under the core-install lock;
+the lipo merge, the architecture checks, the LOCAL_CORE marker and the framework install follow
+(`repo.toml [justfile_recipes.by_workspace.build-sdk-ios-local]`).
 """
 
 [targets.wasm]
@@ -144,6 +171,7 @@ ABI and the size gate of artefacts.toml [android] are unchanged.
 [targets.c]
 recipe = "just build-sdk-c"
 command = """cd sdk && TRIPLE=$(rustc -vV | sed -n 's|host: ||p') && \
+just check-release-cfg sdk "$TRIPLE" && \
 env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS CARGO_TARGET_DIR=target \
 CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=false \
 cargo build -p {project}-core --release --features cabi --target "$TRIPLE""""
@@ -155,7 +183,8 @@ This is the only build that enables `cabi` (feature-flags). It produces the libr
 and examples link against; `c/CMakeLists.txt` fails at configure with "run `just build-sdk-c`"
 when `c/lib/` is empty, so there is no hidden build. Like build-sdk-android it pins
 `CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=false` and unsets `RUSTFLAGS` and
-`CARGO_ENCODED_RUSTFLAGS` with `env -u`, so no inherited value turns debug assertions on in the C
+`CARGO_ENCODED_RUSTFLAGS` with `env -u`, and it first runs `just check-release-cfg` for the host
+triple ([recipes.check-release-cfg]), so no flag source turns debug assertions on in the C
 library, whose release build must refuse LOCAL.
 """
 
@@ -216,6 +245,36 @@ output_committed = true
 drift = "`just check-drift`; c-lib owns the test that compiles the header"
 cbindgen = "0.29.4"  # pinned 22nd-Oct-2026 (L-107)
 cbindgen_note = "a normal dependency of sdk/xtask, never a [build-dependencies]"
+post_process = """
+cbindgen 0.29.4 may not place the prelude macros, so the subcommand post-processes the rendered
+header deterministically: `{C_PREFIX}_API <ret> {C_PREFIX}_CALL name(...)` on every function
+declaration and `{C_PREFIX}_CALL` inside the declarator of all five callback typedefs,
+`typedef <ret> ({C_PREFIX}_CALL *{c_prefix}_core_*_cb)(...)` (presentation/cabi.toml
+[generation] header_text)
+"""
+
+[recipes.check-release-cfg]
+recipe = "just check-release-cfg $dir $triples"
+arguments = "$dir is sdk (or desktop for the desktop builds) and $triples a space-separated list"
+run_before = [
+  "just build-sdk-android (the three Android triples)",
+  "just build-sdk-c (the host triple)",
+  "just build-sdk-ios (the five Apple triples, before the core-install lock)",
+]
+probe = """
+A `cargo check --release` per triple, from the named workspace and under the builds' own
+`env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS` with
+`CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=false`, of a throwaway `mktemp -d` probe whose crates
+fail to compile under `cfg(debug_assertions)`. Any other flag source (CARGO_BUILD_RUSTFLAGS, a
+CARGO_TARGET_<TRIPLE>_RUSTFLAGS, a Cargo config rustflags key or per-package profile override, a
+rustc wrapper) that would turn debug assertions on fails the calling build before a core is
+compiled.
+"""
+not_run_by = """
+the two `-local` recipes, which turn debug assertions on by design; they still unset `RUSTFLAGS`
+and `CARGO_ENCODED_RUSTFLAGS` with `env -u` so the profile value is the one that applies
+"""
+source = "repo.toml [justfile_recipes.by_workspace.check-release-cfg]"
 
 [recipes.xtask]
 alias_file = "sdk/.cargo/config.toml"
@@ -282,6 +341,10 @@ check = """
 □ Do build-sdk-android, build-sdk-c and the five build-sdk-ios cargo builds still unset
   `RUSTFLAGS` and `CARGO_ENCODED_RUSTFLAGS` with `env -u` and pin
   `CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=false`, leaving debug assertions to the -local recipes?
+□ Does `just check-release-cfg` run for the build's triples before the first cargo build of
+  build-sdk-android, build-sdk-c and build-sdk-ios?
+□ Do build-sdk-android-local and build-sdk-ios-local also run every cargo build under
+  `env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS`?
 □ Is any command written as a floating version or a version range? -> violation.
 """
 
@@ -320,7 +383,9 @@ build-sdk-android:
 exact_android_right = """
 ✅ Justfile: the one Android recipe, copied from artefacts.toml [android]
 build-sdk-android:
-    cd sdk && env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS \\
+    just check-release-cfg sdk \\
+        "aarch64-linux-android armv7-linux-androideabi x86_64-linux-android" && \\
+        cd sdk && env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS \\
         CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=false \\
         cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -P 30 \\
         -o ../android/sdk/shared/ffi/infrastructure/src/main/jniLibs \\
@@ -335,10 +400,24 @@ binding_recipe_right = """
 ✅ each xtask subcommand carries its recipe's name
 just export-bindings   -> cd sdk && cargo xtask export-bindings
 just export-header     -> cd sdk && cargo xtask export-header
-just build-sdk-android -> cd sdk && env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS \\
+just build-sdk-android -> just check-release-cfg sdk "<three Android triples>" && \\
+                           cd sdk && env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS \\
                            CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=false \\
                            cargo ndk ... build --release -p {project}-core
-just build-sdk-c       -> host-triple build and copy (see [targets.c])
+just build-sdk-android-local -> cd sdk && env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS \\
+                           CARGO_TARGET_DIR=target/local \\
+                           CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true \\
+                           cargo ndk -t arm64-v8a ... build --release -p {project}-core
+just build-sdk-c       -> check-release-cfg for the host triple, then the host-triple build
+                           and copy (see [targets.c])
+"""
+local_flags_wrong = """
+❌ a local build that inherits the caller's flags
+build-sdk-android-local:
+    cd sdk && CARGO_TARGET_DIR=target/local CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true \\
+        cargo ndk -t arm64-v8a -P 30 ... build --release -p {project}-core
+# wrong: a -Cdebug-assertions inherited in RUSTFLAGS or CARGO_ENCODED_RUSTFLAGS outranks the
+# profile; the recipe must start `env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS`
 """
 alignment_wrong = """
 ❌ a 4 KB-aligned library shipped in a 16 KB package
@@ -364,6 +443,7 @@ must_match = [
   "grep -n 'cargo xtask export-bindings' Justfile",
   "grep -n 'cargo xtask export-header' Justfile",
   "grep -n 'cargo build -p {project}-core --release --features cabi' Justfile",
+  "grep -n 'just check-release-cfg sdk' Justfile",
   "grep -n 'xtask = \"run -p xtask --\"' sdk/.cargo/config.toml",
   "grep -rn 'llvm-readelf' sdk/xtask/src",
   "grep -n 'aarch64-linux-android' sdk/rust-toolchain.toml",
