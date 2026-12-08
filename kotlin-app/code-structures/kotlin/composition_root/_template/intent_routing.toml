@@ -23,6 +23,7 @@ source_set = "main"
 # ============================================================
 [formatting]
 ktlint_style = "official"
+editorconfig = "android/.editorconfig: ktlint_code_style = ktlint_official, max_line_length = 100 and ktlint_function_naming_ignore_when_annotated_with = Composable, so a PascalCase @Composable passes standard:function-naming"
 indent_style = "spaces"
 indent_size = 4
 max_line_length = 100
@@ -49,6 +50,10 @@ internal class IntentRouting @Inject constructor() {
     val pending: StateFlow<IntentDestination?> = _pending.asStateFlow()
 
     fun handle(intent: Intent) {
+        if (intent.action != Intent.ACTION_MAIN) {
+            _pending.value = IntentDestination.Loans
+            return
+        }
         if (intent.isPlainLaunch()) return
         _pending.value = parse(intent) ?: IntentDestination.Loans
     }
@@ -68,11 +73,16 @@ internal sealed interface IntentDestination {
     data class Renewal(val approvalId: ApprovalId) : IntentDestination
     data class Run(val runId: RunId) : IntentDestination
     data class Alert(val alertKey: String) : IntentDestination
+    data class Surface(val surface: DeskSurface) : IntentDestination
     data object Loans : IntentDestination
 }
+
+internal enum class DeskSurface { DESK, FINES, BORROW_AND_RETURN, DUE_DATE_REMINDERS }
 """
 notes = """
-The parser is a pure function of the intent's action and its id extras. An id is re-read through the
+The parser is a pure function of the intent's action, its id extras and its alert surface. Only
+`Intent.ACTION_MAIN` is routed, because every SDK notification opens the launcher intent; any other
+action sets `Loans` before an extra is read. An id is re-read through the
 surface that owns it after navigation, never taken as truth from the intent; a missing or malformed
 id
 falls back to the destination's list screen. `consume()` is called by the shell once it has
@@ -103,7 +113,7 @@ composition concern.
 visibility = "internal"
 mutability = "val"
 pending = "val pending: StateFlow<IntentDestination?> - the one destination the shell consumes; null when nothing is pending"
-keys = "the NotificationExtras keys: loan, renewal, run and alert ids; no other extra is read"
+keys = "the NotificationExtras keys: loan, renewal, run and alert ids and the alert surface; no other extra is read"
 notes = """
 The class holds one private mutable flow and its read-only view. It stores no `Intent`, no `Bundle`
 and
@@ -120,7 +130,7 @@ constructor = "@Inject constructor()"
 name = "handle"
 visibility = "internal"
 signature = "fun handle(intent: Intent)"
-description = "Ignores plain launcher intents and parses other intents with Loans as the fallback"
+description = "Sets Loans for any action but ACTION_MAIN, ignores plain launcher intents and parses the rest with Loans as the fallback"
 
 [[methods.common]]
 name = "consume"
@@ -132,13 +142,19 @@ description = "Clears the pending destination after the shell has navigated to i
 name = "parse"
 visibility = "private"
 signature = "private fun parse(intent: Intent): IntentDestination?"
-description = "Reads the id extras under NotificationExtras; null if none are valid"
+description = "Reads the id extras and the alert surface under NotificationExtras; null if none are valid"
 
 [[methods.common]]
 name = "idOrNull"
 visibility = "private"
 signature = "private fun Intent.idOrNull(key: String): String?"
 description = "Reads an id extra and validates its uuid shape before it becomes a kernel id"
+
+[[methods.common]]
+name = "surfaceOrNull"
+visibility = "private"
+signature = "private fun Intent.surfaceOrNull(): DeskSurface?"
+description = "Maps EXTRA_ALERT_SURFACE to one of the four DeskSurface entries; null for any other value"
 
 # ============================================================
 # DEPENDENCY INJECTION
@@ -179,7 +195,8 @@ forbidden = [
 ]
 
 [imports.rules]
-ids_only = "the router reads id strings only, under NotificationExtras keys, and validates their uuid shape"
+ids_only = "the router reads id strings and the alert surface name only, under NotificationExtras keys; an id must have the uuid shape and a surface must be one of the four SURFACE_* names"
+action_first = "the action is checked before any extra: an action other than ACTION_MAIN sets Loans, whatever ids it carries"
 untrusted = "an extra is untrusted: a missing, malformed or foreign value falls back, never throws"
 no_side_effects = "the parser starts nothing; the shell performs the one navigation"
 
@@ -217,11 +234,9 @@ output_example = """
 // android/app/src/main/kotlin/{project_package_path}/app/navigation/IntentRouting.kt
 /*
 # Intent Routing
-Turns a notification tap or a deep link into one typed destination. It reads ids only, validates
-their
-shape, and falls back to the loans list for anything it does not recognise; it never reads a text
-extra,
-never opens a URL and never starts an Activity.
+Turns a notification tap or a deep link into one typed destination. It reads ids and the alert
+surface name only, validates them, and falls back to the loans list for anything it does not
+recognise; it never reads a text extra, never opens a URL and never starts an Activity.
 
 ## Provides
 - `IntentRouting`: the parser and the pending destination the shell consumes
@@ -272,14 +287,18 @@ import javax.inject.Singleton
  * - the SDK's approval notification: reads `EXTRA_APPROVAL_ID`, produces `Renewal`
  * - the SDK's run notification: reads `EXTRA_RUN_ID`, produces `Run`
  * - the SDK's lending-desk alert: reads `EXTRA_ALERT_ID`, produces `Alert`
+ * - the SDK's desk digest: reads `EXTRA_ALERT_SURFACE`; each of the four `SURFACE_*` names
+ *   produces `Surface` with its `DeskSurface`, and any other value produces `Loans`
  * - plain `Intent.ACTION_MAIN` with no routing extras or data: leaves startup navigation intact
+ * - any action other than `Intent.ACTION_MAIN`: produces `Loans` before any extra is read, because
+ *   every SDK notification opens the launcher intent
  * - any other intent without a valid id: produces `Loans`
  *
  * Trust Boundary: the intent is untrusted input from another app or from the system. Only the four
- * id
- * extras are read, each through `NotificationExtras` and each validated as a uuid; the parser never
- * executes a deep link, never reads a URL and never trusts an id as truth, because the destination
- * re-reads its object from the SDK surface. A missing or malformed value falls back to `Loans`.
+ * id extras and the alert surface are read, each through `NotificationExtras`; an id is validated
+ * as a uuid and a surface against the four SDK names. The parser never executes a deep link, never
+ * reads a URL and never trusts an id as truth, because the destination re-reads its object from
+ * the SDK surface. A missing or malformed value, or an unsupported action, falls back to `Loans`.
  *
  * Created_on: 23rd-Oct-2026
  * Created_by: Rusty
@@ -291,60 +310,86 @@ import javax.inject.Singleton
  * Related_tickets: N/A
  */
 @Singleton
-internal class IntentRouting @Inject constructor() {
+internal class IntentRouting
+    @Inject
+    constructor() {
+        private val _pending = MutableStateFlow<IntentDestination?>(null)
 
-    private val _pending = MutableStateFlow<IntentDestination?>(null)
+        /** The destination the shell consumes once; null when nothing is pending. */
+        val pending: StateFlow<IntentDestination?> = _pending.asStateFlow()
 
-    /** The destination the shell consumes once; null when nothing is pending. */
-    val pending: StateFlow<IntentDestination?> = _pending.asStateFlow()
-
-    /** Stores a destination for routing intents, with Loans as the fallback. */
-    fun handle(intent: Intent) {
-        if (intent.isPlainLaunch()) return
-        _pending.value = parse(intent) ?: IntentDestination.Loans
-    }
-
-    /** Clears the pending destination after the shell has navigated. */
-    fun consume() {
-        _pending.value = null
-    }
-
-    private fun Intent.isPlainLaunch(): Boolean =
-        action == Intent.ACTION_MAIN && data == null &&
-            !hasExtra(NotificationExtras.EXTRA_TASK_ID) &&
-            !hasExtra(NotificationExtras.EXTRA_APPROVAL_ID) &&
-            !hasExtra(NotificationExtras.EXTRA_RUN_ID) &&
-            !hasExtra(NotificationExtras.EXTRA_ALERT_ID)
-
-    private fun parse(intent: Intent): IntentDestination? {
-        intent.idOrNull(NotificationExtras.EXTRA_TASK_ID)?.let { id ->
-            return IntentDestination.Loan(LoanId(id))
+        /** Stores a destination for routing intents, with Loans as the fallback. */
+        fun handle(intent: Intent) {
+            if (intent.action != Intent.ACTION_MAIN) {
+                // Every SDK notification opens the launcher intent; another action is untrusted.
+                _pending.value = IntentDestination.Loans
+                return
+            }
+            if (intent.isPlainLaunch()) return
+            _pending.value = parse(intent) ?: IntentDestination.Loans
         }
-        intent.idOrNull(NotificationExtras.EXTRA_APPROVAL_ID)?.let { id ->
-            return IntentDestination.Renewal(ApprovalId(id))
-        }
-        intent.idOrNull(NotificationExtras.EXTRA_RUN_ID)?.let { id ->
-            return IntentDestination.Run(RunId(id))
-        }
-        intent.idOrNull(NotificationExtras.EXTRA_ALERT_ID)?.let { id ->
-            return IntentDestination.Alert(id)
-        }
-        return null
-    }
 
-    /** Reads an id extra and accepts it only when it is a hyphenated uuid. */
-    private fun Intent.idOrNull(key: String): String? {
-        val value = getStringExtra(key) ?: return null
-        return value.takeIf { UUID_PATTERN.matches(it) }
-    }
+        /** Clears the pending destination after the shell has navigated. */
+        fun consume() {
+            _pending.value = null
+        }
 
-    private companion object {
-        /** The uuid shape every kernel id carries; a value that does not match is dropped. */
-        private val UUID_PATTERN = Regex(
-            "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
-        )
+        private fun Intent.isPlainLaunch(): Boolean =
+            data == null && ROUTING_EXTRAS.none { key -> hasExtra(key) }
+
+        private fun parse(intent: Intent): IntentDestination? {
+            intent.idOrNull(NotificationExtras.EXTRA_TASK_ID)?.let { id ->
+                return IntentDestination.Loan(LoanId(id))
+            }
+            intent.idOrNull(NotificationExtras.EXTRA_APPROVAL_ID)?.let { id ->
+                return IntentDestination.Renewal(ApprovalId(id))
+            }
+            intent.idOrNull(NotificationExtras.EXTRA_RUN_ID)?.let { id ->
+                return IntentDestination.Run(RunId(id))
+            }
+            intent.idOrNull(NotificationExtras.EXTRA_ALERT_ID)?.let { id ->
+                return IntentDestination.Alert(id)
+            }
+            intent.surfaceOrNull()?.let { surface ->
+                return IntentDestination.Surface(surface)
+            }
+            return null
+        }
+
+        /** Reads an id extra and accepts it only when it is a hyphenated uuid. */
+        private fun Intent.idOrNull(key: String): String? {
+            val value = getStringExtra(key) ?: return null
+            return value.takeIf { UUID_PATTERN.matches(it) }
+        }
+
+        /** Reads the alert surface and accepts only the four surface names the SDK publishes. */
+        private fun Intent.surfaceOrNull(): DeskSurface? =
+            when (getStringExtra(NotificationExtras.EXTRA_ALERT_SURFACE)) {
+                NotificationExtras.SURFACE_DESK -> DeskSurface.DESK
+                NotificationExtras.SURFACE_FINES -> DeskSurface.FINES
+                NotificationExtras.SURFACE_BORROW_AND_RETURN -> DeskSurface.BORROW_AND_RETURN
+                NotificationExtras.SURFACE_DUE_DATE_REMINDERS -> DeskSurface.DUE_DATE_REMINDERS
+                else -> null
+            }
+
+        private companion object {
+            /** The uuid shape every kernel id carries; a value that does not match is dropped. */
+            private val UUID_PATTERN =
+                Regex(
+                    "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+                )
+
+            /** Every extra that makes a launcher intent a routed tap rather than a plain launch. */
+            private val ROUTING_EXTRAS =
+                listOf(
+                    NotificationExtras.EXTRA_TASK_ID,
+                    NotificationExtras.EXTRA_APPROVAL_ID,
+                    NotificationExtras.EXTRA_RUN_ID,
+                    NotificationExtras.EXTRA_ALERT_ID,
+                    NotificationExtras.EXTRA_ALERT_SURFACE,
+                )
+        }
     }
-}
 
 // android/app/src/main/kotlin/{project_package_path}/app/navigation/IntentDestination.kt
 /*
@@ -366,22 +411,65 @@ import {project_package}.sdk.kernel.models.types.identifiers.ApprovalId
 import {project_package}.sdk.kernel.models.types.identifiers.LoanId
 import {project_package}.sdk.kernel.models.types.identifiers.RunId
 
-/** One parsed destination; ids only, never a route string from the intent. */
+/** One parsed destination; ids or a known surface only, never a route string from the intent. */
 internal sealed interface IntentDestination {
-
     /** Open a loan's detail; the id is re-read from the SDK. */
-    data class Loan(val loanId: LoanId) : IntentDestination
+    data class Loan(
+        val loanId: LoanId,
+    ) : IntentDestination
 
     /** Open a renewal's detail; the id is re-read from the SDK. */
-    data class Renewal(val approvalId: ApprovalId) : IntentDestination
+    data class Renewal(
+        val approvalId: ApprovalId,
+    ) : IntentDestination
 
     /** Open the loan a run belongs to. */
-    data class Run(val runId: RunId) : IntentDestination
+    data class Run(
+        val runId: RunId,
+    ) : IntentDestination
 
     /** Open the lending desk, which renders its current alert digest. */
-    data class Alert(val alertKey: String) : IntentDestination
+    data class Alert(
+        val alertKey: String,
+    ) : IntentDestination
+
+    /** EXTRA_ALERT_SURFACE named a known surface - opens that surface's list. */
+    data class Surface(
+        val surface: DeskSurface,
+    ) : IntentDestination
 
     /** The fallback: the loans list, always available. */
     data object Loans : IntentDestination
+}
+
+// android/app/src/main/kotlin/{project_package_path}/app/navigation/DeskSurface.kt
+/*
+# DeskSurface
+The four lending-desk surfaces an SDK desk digest names under EXTRA_ALERT_SURFACE.
+
+Created_on: 8th-Dec-2026
+Created_by: Rusty
+Updated_on: N/A
+Updated_by: N/A
+Reviewed_by: Tech Lead
+Review_date: N/A
+Domain_expert: Tech Lead
+Related_tickets: N/A
+*/
+package {project_package}.app.navigation
+
+/** One SDK alert surface; IntentRouting maps each SURFACE_* name and drops any other value. */
+internal enum class DeskSurface {
+    /** SURFACE_DESK was the digest's surface - opens the lending desk's DeskKey. */
+    DESK,
+
+    /** SURFACE_FINES was the digest's surface - opens the fines feature's FinesKey. */
+    FINES,
+
+    /** SURFACE_BORROW_AND_RETURN was the digest's surface - opens the loan list's LoanListKey. */
+    BORROW_AND_RETURN,
+
+    /** SURFACE_DUE_DATE_REMINDERS was the digest's surface - opens the notices' NoticesKey. */
+    DUE_DATE_REMINDERS,
 }
 """

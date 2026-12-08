@@ -24,6 +24,7 @@ source_set = "main"
 # ============================================================
 [formatting]
 ktlint_style = "official"
+editorconfig = "android/.editorconfig: ktlint_code_style = ktlint_official, max_line_length = 100 and ktlint_function_naming_ignore_when_annotated_with = Composable, so a PascalCase @Composable passes standard:function-naming"
 indent_style = "spaces"
 indent_size = 4
 max_line_length = 100
@@ -408,154 +409,158 @@ import {project_package}.sdk.lending.api.surface.Circulation
  * Related_tickets: N/A
  */
 @HiltViewModel(assistedFactory = RenewalDetailViewModel.Factory::class)
-internal class RenewalDetailViewModel @AssistedInject constructor(
-    @Assisted approvalId: String,
-    private val agent: Circulation,
-    private val mapper: RenewalUiMapper,
-    private val errorMessages: ErrorMessageMapper,
-    private val logger: Logger,
-) : ViewModel() {
-
-    /** Hilt assisted factory invoked by RenewalDetailRoute with the id's String value */
-    @AssistedFactory
-    internal interface Factory {
-        /** Creates the ViewModel bound to one Navigation 3 approvalId argument */
-        fun create(approvalId: String): RenewalDetailViewModel
-    }
-
-    /** The kernel id used by the mapper and the circulation surface. */
-    private val approvalId: ApprovalId = ApprovalId(approvalId)
-
-    /** The content state - one variant per ApprovalKind, plus Loading, Expired and Failed */
-    private val contentState =
-        MutableStateFlow<RenewalDetailUiState>(RenewalDetailUiState.Loading)
-
-    /** The decision guard - its own flow, so a content emission cannot clear it */
-    private val submitting = MutableStateFlow(false)
-
-    /** The whole rendering input: the content state combined with the decision guard */
-    val uiState: StateFlow<RenewalDetailUiState> = combine(contentState, submitting) {
-            state,
-            submitting,
-        ->
-        state.withSubmitting(submitting)
-    }.stateIn(
-        scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(5_000),
-        initialValue = RenewalDetailUiState.Loading,
-    )
-
-    /** One-off effects - delivered once, never replayed after process death (D7) */
-    private val _effects = Channel<RenewalDetailUiEffect>(Channel.BUFFERED)
-    val effects: Flow<RenewalDetailUiEffect> = _effects.receiveAsFlow()
-
-    /** The one observer of the renewal stream; Retry cancels it before starting another */
-    private var observeJob: Job? = null
-
-    init {
-        observe()
-    }
-
-    /**
-     * Applies one user intent to the screen.
-     *
-     * Purpose: The single entry point the stateless screen calls. An exhaustive `when` over the
-     * sealed `RenewalDetailUiEvent` sends each intent to its handler: the review gate opens
-     * locally, approve and deny run one surface call each, and Retry re-subscribes after a
-     * retryable failure. The method never launches an unbounded number of calls: a second
-     * HoldConfirmed or DenyClicked while a decision is in flight is ignored, so a double tap cannot
-     * decide twice. An approval
-     * that is no longer pending is refused by the SDK and mapped, not re-checked here.
-     *
-     * Parameters:
-     * - `event: RenewalDetailUiEvent`: the intent the screen raised
-     *
-     * Return Value: Unit. The result arrives as the next `uiState` value and, for a hand-off, as
-     * `RenewalDetailUiEffect.OpenCheckout`.
-     *
-     * Threading: main thread; launches in `viewModelScope`; the surface calls are main-safe by the
-     * SDK's contract, so no dispatcher is switched.
-     *
-     * Created_on: 23rd-Oct-2026
-     * Created_by: Rusty
-     * Updated_on: N/A
-     * Updated_by: N/A
-     * Reviewed_by: Tech Lead
-     * Review_date: N/A
-     * Domain_expert: Product Owner
-     * Related_tickets: N/A
-     */
-    fun onEvent(event: RenewalDetailUiEvent) {
-        when (event) {
-            RenewalDetailUiEvent.ReviewCompleted -> markReviewed()
-            RenewalDetailUiEvent.HoldConfirmed -> confirm()
-            RenewalDetailUiEvent.DenyClicked -> deny()
-            RenewalDetailUiEvent.RetryClicked -> observe()
+internal class RenewalDetailViewModel
+    @AssistedInject
+    constructor(
+        @Assisted approvalId: String,
+        private val agent: Circulation,
+        private val mapper: RenewalUiMapper,
+        private val errorMessages: ErrorMessageMapper,
+        private val logger: Logger,
+    ) : ViewModel() {
+        /** Hilt assisted factory invoked by RenewalDetailRoute with the id's String value */
+        @AssistedFactory
+        internal interface Factory {
+            /** Creates the ViewModel bound to one Navigation 3 approvalId argument */
+            fun create(approvalId: String): RenewalDetailViewModel
         }
-    }
 
-    /** Opens the review gate of the current content state - no surface call */
-    private fun markReviewed() {
-        contentState.update { state -> state.withReviewed() }
-    }
+        /** The kernel id used by the mapper and the circulation surface. */
+        private val approvalId: ApprovalId = ApprovalId(approvalId)
 
-    /** Calls Circulation.approveStep once and maps its Outcome into a state and an effect */
-    private fun confirm() {
-        if (!submitting.compareAndSet(expect = false, update = true)) return
-        viewModelScope.launch {
-            try {
-                when (val result = agent.approveStep(approvalId)) {
-                    is Outcome.Ok -> {
-                        val handoff = result.value.handoff
-                        if (handoff != null) {
-                            _effects.send(RenewalDetailUiEffect.OpenCheckout(handoff))
-                        } else {
-                            _effects.send(RenewalDetailUiEffect.NavigateBack)
-                        }
-                    }
-                    is Outcome.Err -> {
-                        logger.warn(
-                            LogEvents.APPROVAL_DECISION_FAILED,
-                            AppLogField.ErrorCodeField(result.error.code),
-                        )
-                        contentState.update { state ->
-                            state.withError(errorMessages.toUiText(result.error))
-                        }
-                    }
-                }
-            } finally {
-                submitting.value = false
+        /** The content state - one variant per ApprovalKind, plus Loading, Expired and Failed */
+        private val contentState =
+            MutableStateFlow<RenewalDetailUiState>(RenewalDetailUiState.Loading)
+
+        /** The decision guard - its own flow, so a content emission cannot clear it */
+        private val submitting = MutableStateFlow(false)
+
+        /** The whole rendering input: the content state combined with the decision guard */
+        val uiState: StateFlow<RenewalDetailUiState> =
+            combine(contentState, submitting) {
+                state,
+                submitting,
+                ->
+                state.withSubmitting(submitting)
+            }.stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.WhileSubscribed(5_000),
+                initialValue = RenewalDetailUiState.Loading,
+            )
+
+        /** One-off effects - delivered once, never replayed after process death (D7) */
+        private val _effects = Channel<RenewalDetailUiEffect>(Channel.BUFFERED)
+        val effects: Flow<RenewalDetailUiEffect> = _effects.receiveAsFlow()
+
+        /** The one observer of the renewal stream; Retry cancels it before starting another */
+        private var observeJob: Job? = null
+
+        init {
+            observe()
+        }
+
+        /**
+         * Applies one user intent to the screen.
+         *
+         * Purpose: The single entry point the stateless screen calls. An exhaustive `when` over the
+         * sealed `RenewalDetailUiEvent` sends each intent to its handler: the review gate opens
+         * locally, approve and deny run one surface call each, and Retry re-subscribes after a
+         * retryable failure. The method never launches an unbounded number of calls: a second
+         * HoldConfirmed or DenyClicked while a decision is in flight is ignored, so a double tap
+         * cannot decide twice. An approval that is no longer pending is refused by the SDK and
+         * mapped, not re-checked here.
+         *
+         * Parameters:
+         * - `event: RenewalDetailUiEvent`: the intent the screen raised
+         *
+         * Return Value: Unit. The result arrives as the next `uiState` value and, for a hand-off,
+         * as `RenewalDetailUiEffect.OpenCheckout`.
+         *
+         * Threading: main thread; launches in `viewModelScope`; the surface calls are main-safe by
+         * the SDK's contract, so no dispatcher is switched.
+         *
+         * Created_on: 23rd-Oct-2026
+         * Created_by: Rusty
+         * Updated_on: N/A
+         * Updated_by: N/A
+         * Reviewed_by: Tech Lead
+         * Review_date: N/A
+         * Domain_expert: Product Owner
+         * Related_tickets: N/A
+         */
+        fun onEvent(event: RenewalDetailUiEvent) {
+            when (event) {
+                RenewalDetailUiEvent.ReviewCompleted -> markReviewed()
+                RenewalDetailUiEvent.HoldConfirmed -> confirm()
+                RenewalDetailUiEvent.DenyClicked -> deny()
+                RenewalDetailUiEvent.RetryClicked -> observe()
             }
         }
-    }
 
-    /** Calls Circulation.denyStep once; a denial is as explicit as a renewal */
-    private fun deny() {
-        if (!submitting.compareAndSet(expect = false, update = true)) return
-        viewModelScope.launch {
-            try {
-                when (val result = agent.denyStep(approvalId)) {
-                    is Outcome.Ok -> _effects.send(RenewalDetailUiEffect.NavigateBack)
-                    is Outcome.Err -> contentState.update { state ->
-                        state.withError(errorMessages.toUiText(result.error))
+        /** Opens the review gate of the current content state - no surface call */
+        private fun markReviewed() {
+            contentState.update { state -> state.withReviewed() }
+        }
+
+        /** Calls Circulation.approveStep once and maps its Outcome into a state and an effect */
+        private fun confirm() {
+            if (!submitting.compareAndSet(expect = false, update = true)) return
+            viewModelScope.launch {
+                try {
+                    when (val result = agent.approveStep(approvalId)) {
+                        is Outcome.Ok -> {
+                            val handoff = result.value.handoff
+                            if (handoff != null) {
+                                _effects.send(RenewalDetailUiEffect.OpenCheckout(handoff))
+                            } else {
+                                _effects.send(RenewalDetailUiEffect.NavigateBack)
+                            }
+                        }
+                        is Outcome.Err -> {
+                            logger.warn(
+                                LogEvents.APPROVAL_DECISION_FAILED,
+                                AppLogField.ErrorCodeField(result.error.code),
+                            )
+                            contentState.update { state ->
+                                state.withError(errorMessages.toUiText(result.error))
+                            }
+                        }
                     }
+                } finally {
+                    submitting.value = false
                 }
-            } finally {
-                submitting.value = false
             }
         }
-    }
 
-    /** Collects the loadable pending-renewal state; Retry replaces the collector */
-    private fun observe() {
-        observeJob?.cancel()
-        contentState.value = RenewalDetailUiState.Loading
-        observeJob = viewModelScope.launch {
-            agent.pendingApprovals
-                .collect { renewals ->
-                    contentState.value = mapper.toDetailState(renewals, approvalId)
+        /** Calls Circulation.denyStep once; a denial is as explicit as a renewal */
+        private fun deny() {
+            if (!submitting.compareAndSet(expect = false, update = true)) return
+            viewModelScope.launch {
+                try {
+                    when (val result = agent.denyStep(approvalId)) {
+                        is Outcome.Ok -> _effects.send(RenewalDetailUiEffect.NavigateBack)
+                        is Outcome.Err ->
+                            contentState.update { state ->
+                                state.withError(errorMessages.toUiText(result.error))
+                            }
+                    }
+                } finally {
+                    submitting.value = false
+                }
+            }
+        }
+
+        /** Collects the loadable pending-renewal state; Retry replaces the collector */
+        private fun observe() {
+            observeJob?.cancel()
+            contentState.value = RenewalDetailUiState.Loading
+            observeJob =
+                viewModelScope.launch {
+                    agent.pendingApprovals
+                        .collect { renewals ->
+                            contentState.value = mapper.toDetailState(renewals, approvalId)
+                        }
                 }
         }
     }
-}
 """
