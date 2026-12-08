@@ -51,8 +51,8 @@ one-time code, never the identity API. Sign-out clears the session, the redactor
 default = "the wire's phone-OTP flow: PATH_SESSION_LOGIN and PATH_SESSION_VERIFY, run by the background"
 collect = "the popup collects the number and the code; it never sees the response's bearer"
 otp_window = "the login response's otp_expires_at_ms (epoch milliseconds) and resend_after_ms (a delay in milliseconds) drive the popup's resend timer: the popup keeps the expiry, sets its resend deadline to Date.now() + resendAfterMs and enables the localized resend action once that deadline or the expiry passes; no challenge id is on the wire"
-recurring_alarms = "a successful verify awaits ensureScheduledAlarms after backgroundSession.startSession and before it returns signedIn, because sign-out cleared capture-reconcile and due-date; a scheduling failure is logged as at startup and does not undo the stored sign-in"
-wrong_code = "a wrong code spends the challenge (L-137); the popup starts a new login rather than retrying silently"
+recurring_alarms = "a successful verify awaits ensureScheduledAlarms after backgroundSession.startSession and before it returns the member summary, because sign-out cleared capture-reconcile and due-date; a scheduling failure is logged as at startup and does not undo the stored sign-in"
+wrong_code = "a wrong code spends the challenge (L-137): its 401 UNAUTHENTICATED answers a request sent without a bearer, so it expires nothing; verify rethrows it as the typed auth error and the popup shows the refused code and starts a new login rather than retrying silently"
 oidc = "when the product uses OIDC: a first-party web tab, a one-time code returned to the background, an exchange on the product's existing session route; no cookie is set or read and the bearer is never in a URL"
 oidc_gap = "if the product has no existing exchange route, the OIDC path is later work and needs its own wire-contract row  # [confirm] (S-24)"
 identity_api = "the identity API is never used; Safari has none"
@@ -84,7 +84,7 @@ lifetime = "until sign-out or a browser restart; after browser restart, the memb
 x_device_id = "a separate per-install X-Device-Id from storage.local, never derived from the member or the page"
 
 [expiry]
-proactive = "a successful verify clears any prior SESSION_EXPIRED marker, persists the local deadline (SESSION_LIFETIME_MS after sign-in) through setExpiresAtMs before the bearer, then schedules the one-shot session-expiry alarm at it; the router, every startup and every wire attempt check that deadline before session-dependent work, so a cold wake, a held client or a retry past it expires the session and persists SESSION_EXPIRED; the wire carries no token expiry"
+proactive = "a successful verify saves the bearer, then persists the local deadline (SESSION_LIFETIME_MS after sign-in) through setExpiresAtMs and clears any prior SESSION_EXPIRED marker, then schedules the one-shot session-expiry alarm at it; the router, every startup and every wire attempt check that deadline before session-dependent work, so a cold wake, a held client or a retry past it expires the session and persists SESSION_EXPIRED; the wire carries no token expiry"
 reactive = '''
 A 401 queues expiry behind earlier transitions through backgroundSession and persists
 SESSION_EXPIRED after teardown. The transition logs and rethrows storage errors. The detached 401
@@ -128,7 +128,8 @@ check = """
 - Is the bearer only in storage.session and never in a URL, cookie or log?
 - Does a 401 clear the session and a 426 render update-required?
 - Does sign-out clear the session, the redactor map and the alarms?
-- Does a successful verify restore the recurring alarms before it returns signedIn?
+- Does a successful verify restore the recurring alarms before it returns the member summary?
+- Does a wrong code reach the popup as the typed auth error without marking the session expired?
 """
 
 [example]
@@ -139,7 +140,7 @@ export async function verifySession(
   owner: BackgroundSession,
   phoneNumber: string,
   otp: string,
-): Promise<SessionState> {
+): Promise<SessionVerifyResponse> {
   const correlationId = crypto.randomUUID();
   try {
     const apiClient = await owner.apiClient();
@@ -155,11 +156,10 @@ export async function verifySession(
     await ensureScheduledAlarms().catch((error: unknown) => {
       logExtensionError(toExtensionError(error));
     });
-    return { kind: "signedIn", member: { userId: result.user_id } };
+    return { member: { userId: result.user_id } };
   } catch (error: unknown) {
-    if (isApiError(error) && error.code === "UNAUTHENTICATED") {
-      return { kind: "signedOut" };
-    }
+    // A wrong code answers 401 UNAUTHENTICATED to this signed-out request; it maps to the auth
+    // kind, so the popup shows the refused code and returns to the phone step for a new login.
     const extensionError = toExtensionError(error, correlationId);
     logExtensionError(extensionError);
     throw extensionError;
@@ -176,7 +176,7 @@ read_first = [
 do = [
   "run the login and verify flow in the background",
   "store the device_token through backgroundSession.startSession, never behind the live Session",
-  "await ensureScheduledAlarms on a successful verify before returning signedIn",
+  "await ensureScheduledAlarms on a successful verify before returning the member summary",
   "start a new login after a wrong code",
 ]
 never = [
