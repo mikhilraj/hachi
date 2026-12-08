@@ -907,6 +907,25 @@ mod imp {
     );
 }
 
+#[cfg(any(windows, test))]
+const FILE_ATTRIBUTE_READONLY: u32 = 0x0000_0001;
+#[cfg(any(windows, test))]
+const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
+
+#[cfg(any(windows, test))]
+fn next_read_only_attributes(current: u32, read_only: bool) -> u32 {
+    if read_only {
+        (current & !FILE_ATTRIBUTE_NORMAL) | FILE_ATTRIBUTE_READONLY
+    } else {
+        let cleared = current & !FILE_ATTRIBUTE_READONLY;
+        if cleared == 0 {
+            FILE_ATTRIBUTE_NORMAL
+        } else {
+            cleared
+        }
+    }
+}
+
 /// Windows: directory handles, and children opened, created, renamed and removed relative to
 /// them with `NtCreateFile` and `SetFileInformationByHandle`. A reparse point (symlink, junction
 /// or any other) is opened itself, never followed, and refused wherever it is met.
@@ -923,7 +942,10 @@ mod imp {
     use std::ptr::{self, null, null_mut};
     use std::sync::atomic::{AtomicU32, Ordering};
 
-    use super::{Dir, EntryKind, symlink_refused};
+    use super::{
+        Dir, EntryKind, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, next_read_only_attributes,
+        symlink_refused,
+    };
     use crate::error::{HachiError, Result};
 
     type Handle = *mut c_void;
@@ -967,9 +989,7 @@ mod imp {
     const OBJ_CASE_INSENSITIVE: u32 = 0x0000_0040;
     const OBJ_DONT_REPARSE: u32 = 0x0000_1000;
 
-    const FILE_ATTRIBUTE_READONLY: u32 = 0x0000_0001;
     const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
-    const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
@@ -977,6 +997,7 @@ mod imp {
     const STATUS_INVALID_PARAMETER: i32 = 0xC000_000D_u32 as i32;
 
     // `FILE_INFO_BY_HANDLE_CLASS` values.
+    const FILE_BASIC_INFO: i32 = 0;
     const FILE_RENAME_INFO: i32 = 3;
     const FILE_DISPOSITION_INFO: i32 = 4;
     const FILE_FULL_DIRECTORY_INFO: i32 = 14;
@@ -1013,6 +1034,16 @@ mod imp {
     const SE_FILE_OBJECT: u32 = 1;
     const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
     const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+
+    #[repr(C)]
+    struct BasicInfo {
+        creation_time: i64,
+        last_access_time: i64,
+        last_write_time: i64,
+        change_time: i64,
+        file_attributes: u32,
+    }
+    const _: () = assert!(size_of::<BasicInfo>() == 40);
 
     #[repr(C)]
     struct UnicodeString {
@@ -1612,9 +1643,30 @@ mod imp {
     /// Set or clear the read-only attribute of the open file or directory `file` (opened with
     /// `FILE_READ_ATTRIBUTES` and `FILE_WRITE_ATTRIBUTES`).
     fn set_read_only_attribute(file: &File, read_only: bool) -> io::Result<()> {
-        let mut permissions = file.metadata()?.permissions();
-        permissions.set_readonly(read_only);
-        file.set_permissions(permissions)
+        let current = info(file)?.attributes;
+        let file_attributes = next_read_only_attributes(current, read_only);
+        let basic = BasicInfo {
+            creation_time: 0,
+            last_access_time: 0,
+            last_write_time: 0,
+            change_time: 0,
+            file_attributes,
+        };
+        // SAFETY: `file` is open with `FILE_WRITE_ATTRIBUTES`, and `basic` is a live, fully
+        // initialized `FILE_BASIC_INFO` whose exact size is passed to the call.
+        let set = unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FILE_BASIC_INFO,
+                (&raw const basic).cast(),
+                size_of::<BasicInfo>() as u32,
+            )
+        };
+        if set != 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
     }
 
     pub(super) fn make_read_only(dir: &Dir) -> Result<bool> {
@@ -1729,16 +1781,32 @@ mod imp {
             null(),
         )
         .map_err(io_err)?;
-        set_read_only_attribute(&attributes, false).map_err(io_err)
+        set_read_only_attribute(&attributes, false).map_err(io_err)?;
+        let after = info(&attributes).map_err(io_err)?;
+        if after.attributes & FILE_ATTRIBUTE_READONLY != 0 {
+            return Err(io_err(io::Error::other(
+                "could not clear read-only attribute",
+            )));
+        }
+        Ok(())
     }
 
     pub(super) fn make_file_writable(dir: &Dir, name: &str) -> Result<()> {
+        let path = dir.path.join(name);
         let (file, found) =
             open_file_attributes(dir, name, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)?;
         if found.links > 1 || found.attributes & FILE_ATTRIBUTE_READONLY == 0 {
             return Ok(());
         }
-        set_read_only_attribute(&file, false).map_err(|e| HachiError::io(dir.path.join(name), e))
+        set_read_only_attribute(&file, false).map_err(|e| HachiError::io(&path, e))?;
+        let after = info(&file).map_err(|e| HachiError::io(&path, e))?;
+        if after.attributes & FILE_ATTRIBUTE_READONLY != 0 {
+            return Err(HachiError::io(
+                &path,
+                io::Error::other("could not clear read-only attribute"),
+            ));
+        }
+        Ok(())
     }
 
     pub(super) fn create_dir(dir: &Dir, name: &str, private: bool) -> Result<Dir> {
@@ -2169,6 +2237,41 @@ mod component_tests {
         ] {
             assert!(component_problem(bad).is_some(), "{bad:?} was accepted");
         }
+    }
+}
+
+#[cfg(test)]
+mod read_only_attribute_tests {
+    use super::{FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, next_read_only_attributes};
+
+    #[test]
+    fn clearing_only_read_only_selects_normal() {
+        let attributes = next_read_only_attributes(FILE_ATTRIBUTE_READONLY, false);
+        assert_eq!(attributes, FILE_ATTRIBUTE_NORMAL);
+        assert_ne!(attributes, 0);
+    }
+
+    #[test]
+    fn clearing_read_only_preserves_archive() {
+        assert_eq!(next_read_only_attributes(0x21, false), 0x20);
+    }
+
+    #[test]
+    fn clearing_read_only_preserves_directory() {
+        assert_eq!(next_read_only_attributes(0x11, false), 0x10);
+    }
+
+    #[test]
+    fn setting_read_only_clears_normal() {
+        assert_eq!(
+            next_read_only_attributes(FILE_ATTRIBUTE_NORMAL, true),
+            FILE_ATTRIBUTE_READONLY
+        );
+    }
+
+    #[test]
+    fn setting_read_only_preserves_archive() {
+        assert_eq!(next_read_only_attributes(0x20, true), 0x21);
     }
 }
 
