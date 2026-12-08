@@ -72,7 +72,7 @@ class_name_pattern = "the resource's name plus Service, e.g. MediaSessionService
 constructor_style = "keyword-only (`*, `) with one parameter per collaborator, each annotated with its port protocol and stored on a private attribute"
 fields_private = "every collaborator is a private attribute (self._registry, self._transport, self._speech, self._backend, self._clock); no public attribute and no setter"
 public_methods = "the use cases only: start_session, stop_session, shutdown, relay_segment"
-private_methods = "a `_`-prefixed helper only when two use cases share a step; `_fail_session` cancels the relay, then `_mark_failed` marks FAILED, frees the slot and starts the one failed delivery at that transition without awaiting anything, so a stalled or cancelled release never suppresses it, and `_release_failed` releases every attached leg and logs one allow-listed release failure; `_drain_relay` stops new segments, drains the queue for at most RELAY_DRAIN_SECONDS and returns the dropped count (L-136); `_run_relay` feeds a bounded queue, posts each segment in order and closes or fails on the stream's end; `_emit_lifecycle` is the one lifecycle catch: it logs an exhausted webhook and drops it without failing the caller; `_track_lifecycle` runs every lifecycle delivery as a tracked task and `_wait_lifecycle` waits for its answer only up to LIFECYCLE_ANSWER_WAIT_SECONDS; `_release_legs` releases speech then media through `_awaited_release`, which returns shutdown's own task for a leg shutdown has taken over and otherwise `_release_task`'s, which keeps one release task in flight per tracked leg so a stop racing shutdown awaits it instead of releasing the leg twice; that task stays in `_leg_releases` until it ends and only its own end removes it, so a release that outlived one shutdown is joined, never doubled, by the next; shutdown starts every tracked leg's release in the same step that cancels the relays, so a stalled speech stop, even one a provider close is already waiting on, never holds back a media detach, and records each leg's task in `_shutdown_legs`, whose `_retry_release` alone retries the leg once, as soon as that leg's own release fails while time is left, so a stop or a failed session's wait consumes that task's outcome and starts no release of its own and no leg is detached more than twice; a second shutdown looks in `_shutdown_legs` before it starts a leg's release and joins the task still running there, its retry included, instead of starting another; a caller whose shared release shutdown cancels while the caller itself is not cancelled (`_cancel_requested` tells the two apart) starts no other release and answers the recorded terminal view; `_abort_relay` bars further posts, counts and discards queued segments, and cancels the relay and its producer together; a drain cutoff proceeds with the session close while the tasks finish unwinding; `_forget_relay_when_ended` untracks a pair once both tasks end, using done callbacks when either survives the abort (L-111); shutdown fails every session through `_mark_failed` before its first await, `_stop_for_shutdown` waits for a failed session's releases and failed delivery until the cancel point, and the module's `_wait_until` and `_cancel_by` end every release (each leg's first attempt and its retry), relay and lifecycle delivery by one absolute deadline: what still runs once SHUTDOWN_CANCEL_SHARE of the grace is left is cancelled, from the deadline on each wait one still makes is cancelled again on every event-loop pass, which aborts it, and every outcome is read"
+private_methods = "a `_`-prefixed helper only when two use cases share a step; `_fail_session` aborts the relay without joining it, then `_mark_failed` marks FAILED, frees the slot and starts the one failed delivery at that transition without awaiting anything, so a stalled or cancelled release never suppresses it, and `_release_failed` releases every attached leg and logs one allow-listed release failure; `_drain_relay` stops new segments, drains the queue for at most RELAY_DRAIN_SECONDS and returns the dropped count (L-136); `_run_relay` feeds a bounded queue, posts each segment in order and closes or fails on the stream's end; `_emit_lifecycle` is the one lifecycle catch: it logs an exhausted webhook and drops it without failing the caller; `_track_lifecycle` runs every lifecycle delivery as a tracked task and `_wait_lifecycle` waits for its answer only up to LIFECYCLE_ANSWER_WAIT_SECONDS; `_release_legs` releases speech then media through `_awaited_release`, which returns shutdown's own task for a leg shutdown has taken over and otherwise `_release_task`'s, which keeps one release task in flight per tracked leg so a stop racing shutdown awaits it instead of releasing the leg twice; that task stays in `_leg_releases` until it ends and only its own end removes it, so a release that outlived one shutdown is joined, never doubled, by the next; shutdown starts every tracked leg's release in the same step that cancels the relays, so a stalled speech stop, even one a provider close is already waiting on, never holds back a media detach, and records each leg's task in `_shutdown_legs`, whose `_retry_release` alone retries the leg once, as soon as that leg's own release fails while time is left, so a stop or a failed session's wait consumes that task's outcome and starts no release of its own and no leg is detached more than twice; a second shutdown looks in `_shutdown_legs` before it starts a leg's release and joins the task still running there, its retry included, instead of starting another; a caller whose shared release shutdown cancels while the caller itself is not cancelled (`_cancel_requested` tells the two apart) starts no other release and answers the recorded terminal view; `_abort_relay` bars further posts, counts and discards queued segments, and cancels the relay and its producer together; a drain cutoff proceeds with the session close while the tasks finish unwinding; `_forget_relay_when_ended` untracks a pair once both tasks end, using done callbacks when either survives the abort (L-111); shutdown fails every session through `_mark_failed` before its first await, `_stop_for_shutdown` waits for a failed session's releases and failed delivery until the cancel point, and the module's `_wait_until` and `_cancel_by` end every release (each leg's first attempt and its retry), relay and lifecycle delivery by one absolute deadline: what still runs once SHUTDOWN_CANCEL_SHARE of the grace is left is cancelled, from the deadline on each wait one still makes is cancelled again on every event-loop pass, which aborts it, and every outcome is read"
 
 # ============================================================
 # TEMPLATE
@@ -687,10 +687,15 @@ class MediaSessionService:
     ) -> MediaSession:
         """Moves the session to failed, emits failed once and releases every attached leg.
 
-        The relay is cancelled first. The failed delivery then starts at the transition itself,
-        so a release that stalls or is cancelled never holds it back (L-126(3), L-127(4)).
+        An external failure aborts the relay without joining it, so a post that resists
+        cancellation cannot hold back the FAILED transition. The relay's own failure path does not
+        cancel itself. The failed delivery starts at the transition itself, so a release that
+        stalls or is cancelled never holds it back (L-126(3), L-127(4)).
         """
-        await self._cancel_relay(session.media_session_id)
+        session_id = session.media_session_id
+        if self._relay_tasks.get(session_id) is not asyncio.current_task():
+            self._abort_relay(session_id)
+            self._forget_relay_when_ended(session_id)
         failed, delivery = self._mark_failed(session)
         await self._release_failed(failed, delivery, release_error=release_error)
         return failed
@@ -1090,21 +1095,6 @@ class MediaSessionService:
             # External cancellation of the shielded relay task: wait for cleanup to finish.
             await asyncio.gather(task, return_exceptions=True)
         return 0
-
-    async def _cancel_relay(self, session_id: MediaSessionId) -> None:
-        """Cancels one session's relay and its producer at once, without a drain (L-127, L-136).
-
-        Both are awaited before their tracking is removed, so neither outlives the call; a wait
-        that is itself cancelled leaves the pair to be untracked once both have ended.
-        """
-        task = self._relay_tasks.get(session_id)
-        if task is None or task is asyncio.current_task():
-            return
-        tasks, _ = self._abort_relay(session_id)
-        try:
-            await asyncio.gather(*tasks, return_exceptions=True)
-        finally:
-            self._forget_relay_when_ended(session_id)
 
     def _abort_relay(self, session_id: MediaSessionId) -> tuple[list[asyncio.Task[None]], int]:
         """Stops new posts, counts drops and cancels both relay tasks without awaiting them.

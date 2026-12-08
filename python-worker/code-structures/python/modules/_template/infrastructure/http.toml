@@ -103,6 +103,7 @@ import weakref
 from collections.abc import Callable, Mapping
 from typing import Final, Never, Protocol, runtime_checkable
 
+import anyio
 import httpx
 
 from {worker_package}.application.errors import (
@@ -293,6 +294,8 @@ class HttpClient:
         caller ever holds more than that of one answer. An attempt cancelled before its answer
         arrives, in a TLS negotiation say, closes the network streams it opened before the
         cancellation goes on, so no socket of a connection cut off there is left open (L-127(4)).
+        A transport or stream-closure failure observed while the client is closing becomes
+        PortUnavailableError at once, without a retry.
 
         Args:
             url_or_path: An absolute URL or a path relative to the configured backend base URL.
@@ -330,7 +333,11 @@ class HttpClient:
             except asyncio.CancelledError:
                 await opened.aclose()
                 raise
-            except httpx.TimeoutException as error:
+            except anyio.ClosedResourceError as error:
+                self._raise_if_closing(error)
+                raise
+            except httpx.TransportError as error:
+                self._raise_if_closing(error)
                 last_transport_error = error
                 last_status_error = None
             except (httpx.DecodingError, httpx.InvalidURL) as error:
@@ -341,14 +348,16 @@ class HttpClient:
                     raise PortRejectedError() from error
                 last_status_error = error
                 last_transport_error = None
-            except httpx.TransportError as error:
-                last_transport_error = error
-                last_status_error = None
             else:
                 return body
             if attempt + 1 < MAX_ATTEMPTS:
                 await self._backoff(attempt)
         _raise_exhausted(last_status_error, last_transport_error)
+
+    def _raise_if_closing(self, error: Exception) -> None:
+        """Translates a transport or stream closure met after shutdown begins."""
+        if self._closing:
+            raise PortUnavailableError() from error
 
     def _begin_attempt(self) -> _AttemptStreams:
         """Starts tracking an attempt while the owner is open."""

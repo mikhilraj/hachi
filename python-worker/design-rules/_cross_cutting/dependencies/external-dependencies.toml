@@ -34,6 +34,7 @@ client), eval/exec, and any provider or model word.
 control_api = "the ASGI control-API framework (FastAPI + Starlette) — owned by src/{worker_package}/api/routes/ and src/{worker_package}/api/dependencies.py (api/schemas/ imports only pydantic); imported in main.py for the app factory only"
 server = "the ASGI server (uvicorn) — owned by src/{worker_package}/main.py; the only place it is named, and only to serve build_app with --factory and --no-access-log"
 http_client = "the one HTTP client (httpx) — owned by src/{worker_package}/infrastructure/http/http_client.py; every outbound request (speech, telephony, backend webhooks) goes through that owner"
+async_streams = "the async stream primitives (anyio) — owned by src/{worker_package}/infrastructure/http/http_client.py, which translates its ClosedResourceError when shutdown closes an in-flight stream"
 idna = "the IDNA library (idna), which httpx already depends on — owned by src/{worker_package}/infrastructure/browser/playwright_renderer.py, the only module that imports it: its uts46_remap is the UTS 46 mapping table the render adapter writes a checked host with, nontransitional and without STD3 rules, exactly as WHATWG and the browser write it; the standard library's encodings.idna is IDNA 2003 and does not"
 schemas = "the validation library (pydantic) — owned by src/{worker_package}/api/schemas/ for request and response models, and used alongside pydantic-settings in src/{worker_package}/infrastructure/config/settings.py (Field, SecretStr, validators)"
 settings = "the settings library (pydantic-settings) — owned by src/{worker_package}/infrastructure/config/settings.py; the only reader of product configuration ({PROJECT}_ keys). The one other environment read is child_environment() in the same module, which copies the fixed CHILD_ENV_NAMES allow-list (no {PROJECT}_ key, no secret) for the worker's child processes"
@@ -147,6 +148,7 @@ import weakref
 from collections.abc import Callable, Mapping
 from typing import Final, Never, Protocol, runtime_checkable
 
+import anyio
 import httpx
 
 from {worker_package}.application.errors import (
@@ -337,6 +339,8 @@ class HttpClient:
         caller ever holds more than that of one answer. An attempt cancelled before its answer
         arrives, in a TLS negotiation say, closes the network streams it opened before the
         cancellation goes on, so no socket of a connection cut off there is left open (L-127(4)).
+        A transport or stream-closure failure observed while the client is closing becomes
+        PortUnavailableError at once, without a retry.
 
         Args:
             url_or_path: An absolute URL or a path relative to the configured backend base URL.
@@ -374,7 +378,11 @@ class HttpClient:
             except asyncio.CancelledError:
                 await opened.aclose()
                 raise
-            except httpx.TimeoutException as error:
+            except anyio.ClosedResourceError as error:
+                self._raise_if_closing(error)
+                raise
+            except httpx.TransportError as error:
+                self._raise_if_closing(error)
                 last_transport_error = error
                 last_status_error = None
             except (httpx.DecodingError, httpx.InvalidURL) as error:
@@ -385,14 +393,16 @@ class HttpClient:
                     raise PortRejectedError() from error
                 last_status_error = error
                 last_transport_error = None
-            except httpx.TransportError as error:
-                last_transport_error = error
-                last_status_error = None
             else:
                 return body
             if attempt + 1 < MAX_ATTEMPTS:
                 await self._backoff(attempt)
         _raise_exhausted(last_status_error, last_transport_error)
+
+    def _raise_if_closing(self, error: Exception) -> None:
+        """Translates a transport or stream closure met after shutdown begins."""
+        if self._closing:
+            raise PortUnavailableError() from error
 
     def _begin_attempt(self) -> _AttemptStreams:
         """Starts tracking an attempt while the owner is open."""
