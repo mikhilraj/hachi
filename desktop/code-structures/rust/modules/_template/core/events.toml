@@ -51,7 +51,9 @@ bracket_style = "same_line"
 line_length = 100
 comment_before_each_field = true
 comment_before_each_method = true
-comment_style = "multi_line_block"  # the struct and impls take /* */; fields and private helpers take /// (comment-conventions/formatting.toml [usage])
+# the struct and impls take /* */; fields and private helpers take ///
+# (comment-conventions/formatting.toml [usage])
+comment_style = "multi_line_block"
 fields_before_methods = true
 private_after_public = false
 
@@ -187,7 +189,7 @@ description = "Queues one mapped terminal failure or UPDATE_REQUIRED behind ever
 name = "close_pending"
 visibility = "pub"
 signature = "PendingMap::close(&self)"
-description = "Called by CabiCore::shutdown after close_admission() and the callback detach: resolves every outstanding waiter with SHUT_DOWN (its OperationFailed leaves after the events already in the order), drops buffered completions and refuses later registrations, so no caller waits for the command timeout"
+description = "Called by CabiCore::shutdown after close_admission() and the callback detach: resolves every outstanding waiter with SHUT_DOWN at once (its OperationFailed queues after the events already in the order and leaves through a Tauri blocking-pool worker, never on the shutdown thread, so a stalled EventSink cannot hold _core_shutdown), drops buffered completions and refuses later registrations, so no caller waits for the command timeout"
 
 # ============================================================
 # DEPENDENCY INJECTION
@@ -759,12 +761,16 @@ impl PendingMap {
 
     /*
     Purpose: close() runs once at shutdown, after CabiCore has detached the callbacks, so no
-    completion can arrive any more. Every outstanding waiter resolves with SHUT_DOWN and its
-    OperationFailed event leaves after the events already in the order; buffered completions are
-    dropped, and a verb that registers later answers SHUT_DOWN at once, so no caller waits for
+    completion can arrive any more. Every outstanding waiter resolves with SHUT_DOWN at once and
+    its OperationFailed event queues after the events already in the order; buffered completions
+    are dropped, and a verb that registers later answers SHUT_DOWN at once, so no caller waits for
     COMMAND_TIMEOUT_MS.
 
-    Thread Safety: the waiters are taken under the lock; each send and emit runs after its release.
+    Thread Safety: the waiters are taken under the lock and each send runs after its release. The
+    refusals, and any event a dropped buffered completion held back, leave through drain() on a
+    Tauri blocking-pool worker, never on the calling shutdown thread, so an EventSink that stalls
+    cannot hold _core_shutdown past the drain deadline; when no worker can start, the events stay
+    queued and every waiter already holds its SHUT_DOWN answer.
 
     Created_on: 7th-Dec-2026
     Created_by: Rusty
@@ -792,12 +798,16 @@ impl PendingMap {
             .filter_map(|(id, waiter)| refuse_shut_down(waiter, id))
             .map(Outbound::Ready)
             .collect();
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .outbound
-            .extend(refusals);
-        self.drain();
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        state.outbound.extend(refusals);
+        if state.outbound.is_empty() {
+            return;
+        }
+        drop(state);
+        // The shutdown thread never waits on the EventSink: a worker emits what is ready, and if
+        // none starts it stays queued, each waiter already holding its SHUT_DOWN answer.
+        let pending = self.clone();
+        let _ = async_runtime::spawn_blocking(move || pending.drain());
     }
 
     /// Fills the place `id` holds in the order with its event (or frees it) and emits what is

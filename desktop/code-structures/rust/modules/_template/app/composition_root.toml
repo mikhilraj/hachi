@@ -26,7 +26,8 @@ worker) -> _free on the last CoreHandle drop. Its UiChannel keeps the latest upd
 one FIFO order of every other event until the current document's UI reports its event listener
 installed (LISTENER_READY_NAME; a document that starts loading clears the report); a notice or a
 route carries Delivery { id, document } and leaves only on that document's DELIVERY_ACK_NAME
-acknowledgement, and a failed emit is retried with backoff. Its TauriEventSink hands each core
+acknowledgement; one thread emits at a time with no lock held across the IPC emit, and a failed
+emit is retried with backoff while later events wait behind it. Its TauriEventSink hands each core
 notice's notification-safe body to one ordered notice worker, which shows it once through
 AppState::notify off the pump. It holds no command body, calls no {c_prefix}_* symbol and decides
 no business rule.
@@ -47,7 +48,9 @@ bracket_style = "same_line"
 line_length = 100
 comment_before_each_field = true
 comment_before_each_method = true
-comment_style = "multi_line_block"  # structs, impls and free functions take /* */; fields take /// (comment-conventions/formatting.toml [usage])
+# structs, impls and free functions take /* */; fields take ///
+# (comment-conventions/formatting.toml [usage])
+comment_style = "multi_line_block"
 fields_before_methods = true
 private_after_public = false
 
@@ -162,13 +165,13 @@ description = "Starts the one notice worker on Tauri's blocking pool: it shows e
 name = "on_run_event"
 visibility = "private"
 signature = "fn on_run_event(app: &AppHandle, event: RunEvent, guards: &mut Option<ProcessGuards>, ui: &UiChannel)"
-description = "ExitRequested { code: None, .. } puts the window away through window::hide (to the tray, or minimized without a tray icon) while explicit app.exit(0) (code: Some(_)) proceeds; Exit takes ProcessGuards once, runs shutdown (which lets the notice worker show the notices it accepted) and then detaches the UiChannel, clearing the AppHandle slot and stopping the notice worker"
+description = "ExitRequested { code: None, .. } puts the window away through window::hide (to the tray, or minimized without a tray icon) while explicit app.exit(0) (code: Some(_)) proceeds; Exit takes ProcessGuards once, runs shutdown (which lets the notice worker show the notices it accepted) and then detaches the UiChannel, ending its emits, stopping the notice worker and clearing the AppHandle slot; no lock is held across an IPC emit, so an emit still in flight never delays the detach"
 
 [[methods.common]]
 name = "shutdown"
 visibility = "private"
 signature = "fn shutdown(app: &AppHandle, state: &AppState, guards: ProcessGuards, ui: &UiChannel)"
-description = "Calls state.shutdown_core() (later verbs and local reads are refused before the C ABI, the pump hands on every accepted record and line, the EventSink receives every mapped event, the pump flushes and outstanding waiters answer SHUT_DOWN), then UiChannel::finish_native, which closes native admission and waits at most NOTICE_DRAIN_TIMEOUT while the notice worker shows the notices it accepted (an expiry goes to stderr); on Drained it flushes state.log() through flush_log, and on DeadlineExpired, when the pump may still hold the log writer's lock inside a stalled write, it reports the expiry on stderr through report_drain_deadline_expired and leaves the flush behind the last line to the pump; then it removes the tray icon and drops ProcessGuards; the exit handler then detaches the UiChannel. The last CoreHandle owner calls _free"
+description = "Calls state.shutdown_core() (later verbs and local reads are refused before the C ABI, the pump hands on every accepted record and line, the EventSink receives every mapped event, the pump flushes and outstanding waiters answer SHUT_DOWN), then UiChannel::finish_native, which closes native admission only after Drained (when every notice the pump accepted is queued; after DeadlineExpired admission stays open for the notices the pump still hands over) and waits at most NOTICE_DRAIN_TIMEOUT while the notice worker shows the queued notices (an expiry goes to stderr); on Drained it flushes state.log() through flush_log, and on DeadlineExpired, when the pump may still hold the log writer's lock inside a stalled write, it reports the expiry on stderr through report_drain_deadline_expired and leaves the flush behind the last line to the pump; then it removes the tray icon and drops ProcessGuards; the exit handler then detaches the UiChannel. The last CoreHandle owner calls _free"
 
 [[methods.common]]
 name = "flush_log"
@@ -186,13 +189,13 @@ description = "Writes one allow-listed note (level, action_kind core_shutdown fo
 name = "UiChannel"
 visibility = "private"
 signature = "struct UiChannel { app: Arc<Mutex<Option<AppHandle>>>, pending: Mutex<PendingUi>, retry_wake: Condvar, native: Mutex<NativeNotices>, native_ready: Condvar }"
-description = "The one path to the UI, tracking each notice's two deliveries apart: attach()/detach() fill and clear the AppHandle slot (detach also stops the notice worker and any emit retry); show_natively() queues a notice's notification-safe body for the worker (next_native() hands it on in order) and finish_native() closes that admission at exit and waits, bounded, for the worker to finish; require_update() keeps the latest update requirement and emits it, retrying a failed emit while the document listens; deliver_notice(), deliver_route() and deliver() append to one FIFO order, a notice or a route stamped with the next Delivery id; listener_ready(), the current document's LISTENER_READY_NAME report, replays the update requirement and emits the order again; acknowledge() drops a notice or route when its Delivery names the current document; document_started(), called by the page-load hook, clears the report, drops the transient events already emitted, ends the old document's retry and advances the document count. Transient events stay once emitted until the next page load, so every report of the document replays them, kept ones leave on acknowledgement; each lane has its own quota (NOTICE_RETAIN_CAPACITY notices, UI_RETAIN_CAPACITY (32) routes, TRANSIENT_RETAIN_CAPACITY other events), dropping its own oldest; a failed emit is retried with backoff (EMIT_RETRY_DELAY doubling to EMIT_RETRY_MAX_DELAY) while the same document listens, one retry per document"
+description = "The one path to the UI, tracking each notice's two deliveries apart: attach()/detach() fill and clear the AppHandle slot (detach also ends every emit and any emit retry and stops the notice worker); show_natively() queues a notice's notification-safe body for the worker (next_native() hands it on in order) and finish_native() waits at exit, bounded, while the worker shows the queue, closing that admission first only when the pump drained; require_update() keeps the latest update requirement and emits it at once, ahead of the order and even before a report, retrying a failed emit while the document listens; deliver_notice(), deliver_route() and deliver() append to one FIFO order, a notice or a route stamped with the next Delivery id; listener_ready(), the current document's LISTENER_READY_NAME report, replays the update requirement and emits the order again; acknowledge() drops a notice or route when its Delivery names the current document; document_started(), called by the page-load hook, clears the report, drops the transient events emitted since it, ends the old document's retry and advances the document count. Transient events stay once emitted until the next page load, so every later report of the document replays them, but one a stale report sent leaves if another document starts loading before the genuine report; kept ones leave on acknowledgement; each lane has its own quota (NOTICE_RETAIN_CAPACITY notices, UI_RETAIN_CAPACITY (32) routes, TRANSIENT_RETAIN_CAPACITY other events), dropping its own oldest. flush() emits outside the lock, one thread at a time (the others queue behind it), so no lock is held across an IPC emit; a failed emit stops the order and is retried with backoff (EMIT_RETRY_DELAY doubling to EMIT_RETRY_MAX_DELAY) while the same document listens, one retry per document, and until it succeeds a new event waits behind it instead of emitting at once"
 
 [[methods.common]]
 name = "TauriEventSink::emit"
 visibility = "pub"
 signature = "fn emit(&self, event: CoreEvent)"
-description = "Hands every CoreEvent to UiChannel: a CoreEvent::Notice's native copy is queued for the notice worker, which shows it once through AppState::notify with Notice { title: NOTIFICATION_TITLE ({display_name}), body: notification_body(kind, text), route: notice_route(kind) } (the fixed key hold_available or due_soon for user content, the fine key otherwise; a refused notice is one warn line, never a body), its IPC copy goes to UiChannel::deliver_notice, an update requirement goes to UiChannel::require_update for replay and every other event through ipc_event_from_core to UiChannel::deliver; emit never waits on the OS notifier"
+description = "Hands every CoreEvent to UiChannel: a CoreEvent::Notice's native copy is queued for the notice worker, which shows it once through AppState::notify with Notice { title: NOTIFICATION_TITLE ({display_name}), body: notification_body(kind, text), route: notice_route(kind) } (the fixed key hold_available or due_soon for user content, the fine key otherwise; a refused notice is one warn line, never a body), its IPC copy goes to UiChannel::deliver_notice, an update requirement goes to UiChannel::require_update, which keeps it for replay and emits it at once, and every other event through ipc_event_from_core to UiChannel::deliver; emit never waits on the OS notifier"
 
 [[methods.common]]
 name = "listen"
@@ -498,6 +501,9 @@ struct Outgoing {
     /// The event; a notice or a route carries its Delivery, whose document each emit sets.
     event: Event,
 
+    /// Its arrival number in the channel, so an emit outside the lock finds it again.
+    seq: u64,
+
     /// Set once it was emitted to the current document since that document's listener report.
     sent: bool,
 }
@@ -537,11 +543,18 @@ struct PendingUi {
     /// acknowledgement counts only when it carries the current one.
     document: u64,
 
+    /// How many listener reports arrived; an event whose emit a report overlapped stays unsent,
+    /// so the report's replay sends it again.
+    reports: u64,
+
     /// The last delivery id handed out; ids grow by one and are never reused in the process.
     last_id: u64,
 
-    /// The latest update requirement; replayed on every listener report.
-    update_required: Option<Event>,
+    /// The last arrival number handed out; every kept event and update requirement takes the next.
+    arrived: u64,
+
+    /// The latest update requirement with its arrival number; replayed on every listener report.
+    update_required: Option<(u64, Event)>,
 
     /// Set once the update requirement was emitted since it was recorded or since the latest
     /// listener report; a failed emit leaves it clear, so the retry emits it again.
@@ -549,12 +562,17 @@ struct PendingUi {
 
     /// The one IPC order, oldest first: notices and routes until the current document
     /// acknowledges them, every other event until the next document starts loading after it was
-    /// emitted, so every report of the current document replays it.
+    /// emitted, so every later report of that document replays it.
     order: VecDeque<Outgoing>,
 
-    /// The document the one scheduled emit retry serves; a document that starts loading clears it,
-    /// so the new document schedules its own retry while the old one ends.
+    /// The document the one scheduled emit retry serves; while it is the current document a
+    /// failed emit's backoff runs and a new event waits for that retry. A document that starts
+    /// loading clears it, so the new document schedules its own retry while the old one ends.
     retry_document: Option<u64>,
+
+    /// Set while one thread emits outside the lock; the others leave their events to it, so the
+    /// order stays FIFO and no lock is held across an IPC emit.
+    emitting: bool,
 
     /// Set by detach(): nothing more is emitted and a scheduled retry ends.
     detached: bool,
@@ -569,6 +587,63 @@ impl PendingUi {
             document: self.document,
         }
     }
+
+    /// The arrival number of the next kept event or update requirement.
+    fn next_seq(&mut self) -> u64 {
+        self.arrived += 1;
+        self.arrived
+    }
+
+    /// True while a failed emit's retry backs off for the current document; a new event then
+    /// waits in the order for that retry instead of emitting at once.
+    fn backing_off(&self) -> bool {
+        self.retry_document == Some(self.document)
+    }
+
+    /// The update requirement with its arrival number while it has not been sent.
+    fn unsent_update(&self) -> Option<(u64, Event)> {
+        match &self.update_required {
+            Some((seq, event)) if !self.update_required_sent => Some((*seq, event.clone())),
+            _ => None,
+        }
+    }
+
+    /// The next event flush() emits to the listening `document`, with its arrival number: the
+    /// unsent update requirement first, then the oldest unsent event of the order.
+    fn next_unsent(&self, document: u64) -> Option<(u64, Event)> {
+        self.unsent_update().or_else(|| {
+            self.order
+                .iter()
+                .find(|entry| !entry.sent)
+                .map(|entry| (entry.seq, entry.stamped(document)))
+        })
+    }
+
+    /// Marks the event with arrival number `seq` as sent, unless it was replaced or left the
+    /// order while its emit ran outside the lock.
+    fn mark_sent(&mut self, seq: u64) {
+        if matches!(&self.update_required, Some((update, _)) if *update == seq) {
+            self.update_required_sent = true;
+        } else if let Some(entry) = self.order.iter_mut().find(|entry| entry.seq == seq) {
+            entry.sent = true;
+        }
+    }
+}
+
+/// The held lock of UiChannel's IPC state; flush() takes it and hands it back after its walk.
+type PendingLock<'a> = std::sync::MutexGuard<'a, PendingUi>;
+
+/// What one UiChannel::flush() did.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Flushed {
+    /// Everything was emitted, or nothing can be: no document listens or detach() ran.
+    Done,
+
+    /// Another thread is emitting; it also emits what is queued behind its event.
+    Busy,
+
+    /// An emit failed; the walk stopped at that event and a retry is scheduled.
+    Failed,
 }
 
 /// The native copies of notices, in arrival order, for the one notice worker.
@@ -577,12 +652,16 @@ struct NativeNotices {
     /// Notification-safe bodies not yet handed to AppState::notify, oldest first.
     queue: VecDeque<(CoreNoticeKind, String)>,
 
-    /// Set by finish_native() once the pump drained: no further notice is accepted, and the worker
-    /// shows what is queued and exits.
+    /// Set by finish_native() once the pump drained, when every notice the pump accepted is
+    /// queued: no further notice is accepted, and the worker shows what is queued and exits.
     closed: bool,
 
     /// Set by detach(): the worker exits at once and later notices are not shown.
     stopped: bool,
+
+    /// Set while the worker shows a notice it took from the queue; after an expired drain
+    /// finish_native() waits until it is clear and the queue is empty.
+    showing: bool,
 
     /// Whether the notice worker runs; finish_native() waits until it has exited.
     running: bool,
@@ -596,18 +675,23 @@ worker drains through AppState::notify once setup has started it, so a slow OS n
 holds the pump; at exit the worker shows what it accepted before the slot is cleared. Every IPC
 event the pump and the activation listener hand over waits in one FIFO order until the current
 document reports its EVENT_NAME listener (LISTENER_READY_NAME), and no event overtakes an earlier
-one: progress, completions and failures stay once emitted until the next document starts loading,
-while a notice or a route carries a Delivery { id, document } and stays until the current document
+one: a notice or a route carries a Delivery { id, document } and stays until the current document
 acknowledges it on DELIVERY_ACK_NAME, so a stale report or an emit that reached no listener never
-consumes an event. A document that starts loading clears the report, drops the transient events
-already emitted and advances the document count, so a late acknowledgement from the old document
-releases nothing; every report replays the update requirement and each kept event in order, and
-the UI handles an id once. A failed emit, the update requirement's included, is retried with
-backoff while the same document listens; each document owns its retry.
+consumes it, while progress, completions and failures stay once emitted until the next document
+starts loading. A stale report, which a replaced document sent after the page load, also marks the
+transient events sent: they stay for the genuine report of the same document, but leave if
+another document starts loading first. A document that starts loading clears the report, drops
+the transient events already emitted and advances the document count, so a late acknowledgement
+from the old document releases nothing; every report replays the update requirement and each kept
+event in order, and the UI handles an id once. A failed emit, the update requirement's included,
+stops the order and is retried with backoff while the same document listens; until that retry
+succeeds a new event waits behind it, and each document owns its retry.
 
 Thread Safety: one lock and Condvar order the IPC state and its retry, one lock and Condvar order
-the native queue; the AppHandle is cloned out of its slot before each emit and no lock is held
-across AppState::notify.
+the native queue. No lock is held across an IPC emit: one thread at a time emits outside the lock
+(PendingUi::emitting) while the others queue behind it, so detach(), a page load or an
+acknowledgement never waits on a stalled emit. The AppHandle is cloned out of its slot before each
+emit and no lock is held across AppState::notify.
 */
 struct UiChannel {
     /// The AppHandle slot the setup hook fills and the exit handler clears.
@@ -656,20 +740,21 @@ impl UiChannel {
         *self.app.lock().unwrap_or_else(|e| e.into_inner()) = Some(app);
     }
 
-    /// Clears the slot on setup failure or at the end of exit, stops the notice worker and ends
-    /// every emit and a scheduled retry; later events are dropped.
+    /// Ends every later emit and a scheduled retry, stops the notice worker and clears the slot,
+    /// on setup failure or at the end of exit; later events are dropped. Each step takes its lock
+    /// only briefly, and no emit holds one, so an emit still in flight never delays it.
     fn detach(&self) {
-        self.app.lock().unwrap_or_else(|e| e.into_inner()).take();
-        self.native
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .stopped = true;
-        self.native_ready.notify_all();
         self.pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .detached = true;
         self.retry_wake.notify_all();
+        self.native
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stopped = true;
+        self.native_ready.notify_all();
+        self.app.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
 
     /// Queues the native copy of one notice, its notification-safe body, for the notice worker and
@@ -683,15 +768,19 @@ impl UiChannel {
         self.native_ready.notify_all();
     }
 
-    /// The notice worker's next notice, oldest first; waits while none is queued and returns None
-    /// once detach() stopped the worker or finish_native() closed an empty queue.
+    /// The notice worker's next notice, oldest first, once the previous one was shown; waits while
+    /// none is queued and returns None once detach() stopped the worker or finish_native() closed
+    /// an empty queue.
     fn next_native(&self) -> Option<(CoreNoticeKind, String)> {
         let mut native = self.native.lock().unwrap_or_else(|e| e.into_inner());
+        native.showing = false;
+        self.native_ready.notify_all();
         loop {
             if native.stopped {
                 return None;
             }
             if let Some(notice) = native.queue.pop_front() {
+                native.showing = true;
                 return Some(notice);
             }
             if native.closed {
@@ -713,50 +802,46 @@ impl UiChannel {
         self.native_ready.notify_all();
     }
 
-    /// The shutdown order's native drain, run once the pump has drained: closes native admission
-    /// and waits at most `limit` while the notice worker shows the notices it accepted, the
-    /// AppHandle still set. Drained once the worker has exited; DeadlineExpired when a slow
+    /// The shutdown order's native drain, the AppHandle still set. Once the pump drained
+    /// (`pump_drained`) every notice it accepted is queued, so native admission closes and the
+    /// wait ends when the worker has shown the queue and exited; after an expired drain the pump
+    /// may still hand notices over, so admission stays open and the wait ends when the worker has
+    /// shown every queued notice, late ones included. Either wait lasts at most `limit`; detach()
+    /// then stops the worker. Drained when the wait ended in time; DeadlineExpired when a slow
     /// notifier outlasted the bound.
-    fn finish_native(&self, limit: Duration) -> DrainOutcome {
+    fn finish_native(&self, limit: Duration, pump_drained: bool) -> DrainOutcome {
         let mut native = self.native.lock().unwrap_or_else(|e| e.into_inner());
-        native.closed = true;
-        self.native_ready.notify_all();
-        let waited = self
-            .native_ready
-            .wait_timeout_while(native, limit, |native| native.running);
-        let native = match waited {
+        if pump_drained {
+            native.closed = true;
+            self.native_ready.notify_all();
+        }
+        let busy = |native: &mut NativeNotices| {
+            native.running && (native.closed || native.showing || !native.queue.is_empty())
+        };
+        let waited = self.native_ready.wait_timeout_while(native, limit, busy);
+        let mut native = match waited {
             Ok((native, _)) => native,
             Err(poisoned) => poisoned.into_inner().0,
         };
-        if native.running {
+        if busy(&mut native) {
             DrainOutcome::DeadlineExpired
         } else {
             DrainOutcome::Drained
         }
     }
 
-    /// Records the latest update requirement and emits it now; every listener report replays it,
-    /// and an emit that fails while the document listens is retried.
+    /// Records the latest update requirement and emits it now, ahead of the order, even to a
+    /// document that has not reported yet, unless a failed emit's retry is backing off, which then
+    /// sends it; every listener report replays it, and an emit that fails while the document
+    /// listens is retried.
     fn require_update(self: &Arc<Self>, event: Event) {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        pending.update_required = Some(event);
+        let seq = pending.next_seq();
+        pending.update_required = Some((seq, event));
         pending.update_required_sent = false;
-        if !self.send_update_required(&mut pending) {
-            self.schedule_retry(&mut pending);
+        if !pending.backing_off() {
+            drop(self.flush(pending, true));
         }
-    }
-
-    /// Emits the kept update requirement unless it was sent since it was recorded or since the
-    /// latest listener report; returns false when that emit failed.
-    fn send_update_required(&self, pending: &mut PendingUi) -> bool {
-        if pending.update_required_sent {
-            return true;
-        }
-        let Some(event) = pending.update_required.clone() else {
-            return true;
-        };
-        pending.update_required_sent = self.emit(event);
-        pending.update_required_sent
     }
 
     /// Queues the IPC copy of one notice with the next delivery id and emits the order while the
@@ -769,7 +854,7 @@ impl UiChannel {
             text,
             delivery,
         };
-        self.enqueue(&mut pending, Lane::Notice, event);
+        self.enqueue(pending, Lane::Notice, event);
     }
 
     /// Queues one notification route with the next delivery id and emits the order while the
@@ -778,20 +863,21 @@ impl UiChannel {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         let delivery = pending.next_delivery();
         let event = Event::NotificationActivated { route, delivery };
-        self.enqueue(&mut pending, Lane::Route, event);
+        self.enqueue(pending, Lane::Route, event);
     }
 
     /// Queues one progress, completion or failure event behind every earlier one and emits the
     /// order while the current document listens; once emitted it stays until the next document
     /// starts loading.
     fn deliver(self: &Arc<Self>, event: Event) {
-        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        self.enqueue(&mut pending, Lane::Transient, event);
+        let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        self.enqueue(pending, Lane::Transient, event);
     }
 
     /// Appends one event to the order, dropping the oldest event of its lane when the lane's quota
-    /// is full, and emits the order.
-    fn enqueue(self: &Arc<Self>, pending: &mut PendingUi, lane: Lane, event: Event) {
+    /// is full, and emits the order, unless a failed emit's retry is backing off for the current
+    /// document: the event then waits behind the failed one, and that retry sends both.
+    fn enqueue(self: &Arc<Self>, mut pending: PendingLock<'_>, lane: Lane, event: Event) {
         if pending.detached {
             return;
         }
@@ -801,26 +887,32 @@ impl UiChannel {
                 pending.order.remove(oldest);
             }
         }
+        let seq = pending.next_seq();
         pending.order.push_back(Outgoing {
             lane,
             event,
+            seq,
             sent: false,
         });
-        self.flush(pending);
+        if !pending.backing_off() {
+            drop(self.flush(pending, false));
+        }
     }
 
     /// The current document's report that its EVENT_NAME listener is installed: replays the latest
     /// update requirement and emits the whole order again, oldest first, the transient events it
-    /// was already sent included, so a stale report that raced a page load consumes nothing; the
-    /// UI handles each delivery id once.
+    /// was already sent included, at once even while a retry backs off; the UI handles each
+    /// delivery id once. A stale report from a replaced document consumes no notice or route, but
+    /// the transient events it sends count as sent, so they stay only until the next page load.
     fn listener_ready(self: &Arc<Self>) {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         pending.listening = true;
+        pending.reports += 1;
         pending.update_required_sent = false;
         for entry in pending.order.iter_mut() {
             entry.sent = false;
         }
-        self.flush(&mut pending);
+        drop(self.flush(pending, false));
     }
 
     /// The UI's acknowledgement of one notice or route it received: the event leaves the order when
@@ -834,9 +926,10 @@ impl UiChannel {
     }
 
     /// A document started loading (a reload or a navigation): the old document's listener is gone,
-    /// so the order waits for the new document's report, the transient events already emitted
-    /// leave, an acknowledgement from the old document no longer counts and a retry scheduled for
-    /// it ends while the new document may schedule its own.
+    /// so the order waits for the new document's report, the transient events emitted since the
+    /// last report leave (that report may have been a stale one, so such an event may never have
+    /// reached a listener), an acknowledgement from the old document no longer counts and a retry
+    /// scheduled for it ends while the new document may schedule its own.
     fn document_started(&self) {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         pending.listening = false;
@@ -848,28 +941,66 @@ impl UiChannel {
         self.retry_wake.notify_all();
     }
 
-    /// Emits the update requirement and then the order to the listening document, oldest first,
-    /// skipping what it was already sent: every emitted event stays sent until the next listener
-    /// report, a transient one until the next document starts loading and a notice or a route
-    /// until acknowledged. The first failed emit stops the walk, so nothing overtakes it, and
-    /// schedules a retry. Returns whether everything was emitted.
-    fn flush(self: &Arc<Self>, pending: &mut PendingUi) -> bool {
-        if !pending.listening || pending.detached {
-            return false;
-        }
-        if !self.send_update_required(pending) {
-            self.schedule_retry(pending);
-            return false;
-        }
-        let document = pending.document;
-        while let Some(index) = pending.order.iter().position(|entry| !entry.sent) {
-            if !self.emit(pending.order[index].stamped(document)) {
-                self.schedule_retry(pending);
-                return false;
+    /*
+    Purpose: flush() emits the update requirement and then the order to the listening document,
+    oldest first, skipping what it was already sent: every emitted event stays sent until the
+    next listener report, a transient one until the next document starts loading and a notice or
+    a route until acknowledged. With `unreported` it also offers a new update requirement once to
+    a document that has not reported yet, whose report replays it. One thread emits at a time,
+    outside the lock: it marks the channel emitting, releases the lock for each IPC emit and
+    takes it back, so detach(), a page load or an acknowledgement never waits on a stalled emit,
+    and a thread that finds another one emitting leaves its events to it. An event counts as sent
+    only when no listener report and no page load arrived during its emit; otherwise the walk
+    sends it again. The first failed emit stops the walk, so nothing overtakes it, and schedules a
+    retry while the document listens.
+
+    Returns: the lock again, with Done (everything emitted, or nothing to emit to), Busy (another
+    thread is emitting) or Failed (the emit failed; a listening document has its retry).
+
+    Created_on: 8th-Dec-2026
+    Created_by: Rusty
+    Updated_on: N/A
+    Updated_by: N/A
+    Reviewed_by: Tech Lead
+    Review_date: N/A
+    Domain_expert: Platform Engineer
+    Related_tickets: N/A
+    */
+    fn flush<'a>(
+        self: &'a Arc<Self>,
+        mut pending: PendingLock<'a>,
+        mut unreported: bool,
+    ) -> (PendingLock<'a>, Flushed) {
+        loop {
+            if pending.detached || !(pending.listening || unreported) {
+                return (pending, Flushed::Done);
             }
-            pending.order[index].sent = true;
+            if pending.emitting {
+                return (pending, Flushed::Busy);
+            }
+            let (document, reports) = (pending.document, pending.reports);
+            let next = if pending.listening {
+                pending.next_unsent(document)
+            } else {
+                pending.unsent_update()
+            };
+            let Some((seq, event)) = next else {
+                return (pending, Flushed::Done);
+            };
+            unreported = false;
+            pending.emitting = true;
+            drop(pending);
+            let sent = self.emit(event);
+            pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            pending.emitting = false;
+            if !sent {
+                self.schedule_retry(&mut pending);
+                return (pending, Flushed::Failed);
+            }
+            if pending.document == document && pending.reports == reports {
+                pending.mark_sent(seq);
+            }
         }
-        true
     }
 
     /// Schedules one emit retry for the listening document on Tauri's blocking pool unless one
@@ -889,8 +1020,10 @@ impl UiChannel {
     }
 
     /// The retry schedule_retry() starts for `document`; a page load or detach() wakes it and ends
-    /// it. It clears the scheduled mark only while the mark is still its own, so an ending retry of
-    /// a replaced document never hides the new document's retry.
+    /// it. While another thread emits it waits another round; it clears the scheduled mark, in
+    /// the same lock as its last successful walk, only while the mark is still its own, so no
+    /// event that waited for it is left behind and an ending retry of a replaced document never
+    /// hides the new document's retry.
     fn retry(self: &Arc<Self>, document: u64) {
         let current = |pending: &mut PendingUi| pending.document == document && !pending.detached;
         let mut delay = EMIT_RETRY_DELAY;
@@ -900,10 +1033,16 @@ impl UiChannel {
                 Ok((pending, _)) => pending,
                 Err(poisoned) => poisoned.into_inner().0,
             };
-            if !current(&mut pending) || self.flush(&mut pending) {
+            if !current(&mut pending) {
                 break;
             }
-            delay = (delay * 2).min(EMIT_RETRY_MAX_DELAY);
+            let (guard, flushed) = self.flush(pending, false);
+            pending = guard;
+            match flushed {
+                Flushed::Done => break,
+                Flushed::Busy => {}
+                Flushed::Failed => delay = (delay * 2).min(EMIT_RETRY_MAX_DELAY),
+            }
         }
         if pending.retry_document == Some(document) {
             pending.retry_document = None;
@@ -1550,10 +1689,11 @@ fn setup(
 /*
 Purpose: on_run_event() keeps the process alive on implicit/window-close exit requests (code: None),
 putting the window away through window::hide (to the tray, or minimized without a tray icon), lets
-explicit app.exit(0) from the Quit item (code: Some(_)) proceed to RunEvent::Exit,
-and runs shutdown once with owned ProcessGuards on RunEvent::Exit, which lets the notice worker
-show the notices it accepted, then detaches the UiChannel, clearing the AppHandle slot and stopping
-the notice worker.
+explicit app.exit(0) from the Quit item (code: Some(_)) proceed to RunEvent::Exit, and runs
+shutdown once with owned ProcessGuards on RunEvent::Exit, which lets the notice worker show the
+notices it accepted, then detaches the UiChannel, ending its emits, stopping the notice worker and
+clearing the AppHandle slot; no lock is held across an IPC emit, so an emit still in flight never
+delays the detach.
 
 Thread Safety: Runs on the main thread. shutdown() is idempotent.
 */
@@ -1590,19 +1730,20 @@ fn on_run_event(
 /*
 Purpose: shutdown() runs the one shutdown order: state.shutdown_core() (refusing later verbs,
 detaching callbacks, letting the pump hand on every accepted record and line, waiting until the
-EventSink has received every mapped event and letting the pump flush, resolving outstanding
-waiters with SHUT_DOWN and stopping the core through AppState), then UiChannel::finish_native:
-native admission closes, and after a Drained outcome every notice the pump accepted has reached
-the EventSink, so each native copy is already queued; the notice worker shows the notices it
-accepted while the AppHandle is still set, for at most NOTICE_DRAIN_TIMEOUT (an expiry is one
-stderr note). It then flushes state.log() through flush_log when the pump drained (a failed
-flush is recorded once), removes the tray icon and drops ProcessGuards. A DrainOutcome of
+EventSink has received every mapped event and letting the pump flush, resolving outstanding waiters
+with SHUT_DOWN and stopping the core through AppState, its shutdown diagnostic flushed right behind
+it), then UiChannel::finish_native. After a Drained outcome every notice the pump accepted has
+reached the EventSink, so each native copy is already queued and native admission closes; after
+DeadlineExpired the pump may still hand notices over, so admission stays open. The notice worker
+shows the queued notices while the AppHandle is still set, for at most NOTICE_DRAIN_TIMEOUT (an
+expiry is one stderr note). It then flushes state.log() through flush_log when the pump drained (a
+failed flush is recorded once), removes the tray icon and drops ProcessGuards. A DrainOutcome of
 DeadlineExpired means the pump may still be inside a stalled LogSink write that holds the log
 writer's lock: the expiry is reported on stderr, a path that never takes that lock, and the flush
 behind the last line stays with the pump, so the tray and the guards are released at once. The
 pump's own final flush goes through flush_log as well, so a failed flush it hit is recorded even
-when this flush succeeds or never runs. The exit handler then detaches the UiChannel. A panic
-during shutdown is logged once with its code and no payload.
+when this flush succeeds or never runs. The exit handler then detaches the UiChannel. A panic during
+shutdown is logged once with its code and no payload.
 
 Ownership: ProcessGuards holds one Arc<CoreHandle> and SingleInstanceGuard; CabiCore inside managed
 AppState also owns the handle. The last owner to release it calls _free, even after the loop exits.
@@ -1612,10 +1753,10 @@ Panic Safety: catch_unwind surrounds the body; a panic is logged and swallowed.
 fn shutdown(app: &AppHandle, state: &AppState, guards: ProcessGuards, ui: &UiChannel) {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let drained = state.shutdown_core();
-        // After Drained the EventSink has received every notice the pump accepted, so each
-        // native copy is queued: close native admission and let the notice worker show the
-        // accepted ones while the AppHandle is still set.
-        if ui.finish_native(NOTICE_DRAIN_TIMEOUT) == DrainOutcome::DeadlineExpired {
+        // After Drained every native copy the pump accepted is queued, so native admission
+        // closes; after an expiry it stays open for the notices the pump still hands over.
+        let pump_drained = drained == DrainOutcome::Drained;
+        if ui.finish_native(NOTICE_DRAIN_TIMEOUT, pump_drained) == DrainOutcome::DeadlineExpired {
             report_drain_deadline_expired("notify");
         }
         match drained {
@@ -1653,10 +1794,10 @@ check = """
 - Does the activation listener start after the main window is ready and consume each route once, leaving it in UiChannel's order until the current document's LISTENER_READY_NAME report and acknowledgement?
 - Is the latest update requirement retained, emitted and replayed on every LISTENER_READY_NAME report, even one that arrived before setup?
 - Does TauriEventSink hand each CoreEvent::Notice's notification-safe body to the one notice worker, which shows it once through AppState::notify with the configured title and its kind's route, never the summary or the question, and keep its Event::Notice until the current document acknowledges it, an early notice included?
-- Do notices, routes and later progress leave in one FIFO order with independent quotas, is a failed emit retried with backoff while the document listens, and does only the current document's DELIVERY_ACK_NAME release a notice or a route?
+- Do notices, routes and later progress leave in one FIFO order with independent quotas, emitted by one thread at a time with no lock held across the IPC emit, is a failed emit retried with backoff while the document listens, with every later arrival waiting behind it until the retry succeeds, and does only the current document's DELIVERY_ACK_NAME release a notice or a route?
 - Does a document that starts loading clear the listener report, so a notice or a route during a reload reaches the next document?
 - Do both listeners log a failed poll and retry it after the stop-aware wait, exiting only on shutdown or a closed adapter?
-- Is the shutdown order state.shutdown_core() -> finish_native (bounded) -> state.log().flush() (when the pump drained) -> remove tray -> drop ProcessGuards -> detach the UiChannel -> _free on the last CoreHandle drop?
+- Is the shutdown order state.shutdown_core() -> finish_native (bounded; native admission closes only when the pump drained) -> state.log().flush() (when the pump drained) -> remove tray -> drop ProcessGuards -> detach the UiChannel (never waiting on an emit in flight) -> _free on the last CoreHandle drop?
 - Is a second core refused with CORE_ALREADY_CREATED before a window exists?
 - Does a second launch forward args_os losslessly and return the forward error, never Ok(()) on a failed forward?
 - Is the single-instance listener started only by setup(), after the main window is ready?

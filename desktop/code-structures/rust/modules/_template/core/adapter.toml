@@ -36,7 +36,9 @@ bracket_style = "same_line"
 line_length = 100
 comment_before_each_field = true
 comment_before_each_method = true
-comment_style = "multi_line_block"  # the struct, impls and extern block take /* */; fields and private helpers take /// (comment-conventions/formatting.toml [usage])
+# the struct, impls and extern block take /* */; fields and private helpers take ///
+# (comment-conventions/formatting.toml [usage])
+comment_style = "multi_line_block"
 fields_before_methods = true
 private_after_public = false
 
@@ -213,7 +215,7 @@ description = "Unbound until the SDK exports an operation that performs them: ea
 name = "shutdown"
 visibility = "pub"
 signature = "fn shutdown(&self) -> DrainOutcome"
-description = "Runs the shutdown order once, under one owner (OnceLock): closes admission first (a later verb or local read answers SHUT_DOWN without a C call) and waits for the admitted dispatches to register and the admitted reads to leave the C ABI, then detaches callbacks (the pump drains and flushes), closes the pending map with SHUT_DOWN for every outstanding waiter, stops the core once and logs a non-OK shutdown status (queued off the shutdown thread when the drain expired); returns DeadlineExpired when either bounded wait expired, else Drained. An overlapping call waits for the owner and returns the same outcome, and a later call returns it again"
+description = "Runs the shutdown order once, under one owner (OnceLock): closes admission first (a later verb or local read answers SHUT_DOWN without a C call) and waits for the admitted dispatches to register and the admitted reads to leave the C ABI, then detaches callbacks (the pump drains and flushes), closes the pending map with SHUT_DOWN for every outstanding waiter (their events leave on a blocking-pool worker, so a stalled EventSink never holds _core_shutdown), stops the core once and logs a non-OK shutdown status followed by its own LogSink flush (both queued off the shutdown thread when the drain expired); returns DeadlineExpired when either bounded wait expired, else Drained. An overlapping call waits for the owner and returns the same outcome, and a later call returns it again"
 
 [[methods.common]]
 name = "IncompatibleCore"
@@ -864,10 +866,16 @@ impl CabiCore {
                 error_code: Some(code),
                 ..ShellLogLine::empty()
             };
+            // The pump flushed behind its last line already, so the diagnostic carries its own
+            // flush; after an expired drain both wait on the blocking pool for the stalled writer.
             if drained == DrainOutcome::Drained {
                 log.log(line);
+                log.flush();
             } else {
-                let _ = async_runtime::spawn_blocking(move || log.log(line));
+                let _ = async_runtime::spawn_blocking(move || {
+                    log.log(line);
+                    log.flush();
+                });
             }
         }
         if admitted == DrainOutcome::Drained {
@@ -1555,23 +1563,23 @@ impl CorePort for CabiCore {
     }
 
     /*
-    Purpose: shutdown() first closes admission, so a verb or a local read called from now on
-    answers SHUT_DOWN without reaching the C ABI, and waits for each admitted dispatch to register
-    its waiter and each admitted read to leave the C ABI. It then detaches callbacks with NULL (the
-    pump hands on and flushes what it accepted), closes the pending map so every outstanding waiter
-    answers SHUT_DOWN with its correlation id, and stops the core through CoreHandle's
-    AtomicBool-guarded shutdown. A first non-OK shutdown
-    status is logged through LogSink before state.log().flush(); when the drain expired the pump
-    may still hold a stalled writer, so the line is queued on the blocking pool instead of blocking
-    shutdown. One caller owns the order: an overlapping call waits for it and returns the same
-    outcome, so only the owner resolves waiters with SHUT_DOWN and never before its pump drained,
-    and a later call returns that outcome again, so a drain that expired is never reported Drained.
-    `_core_shutdown` never runs a second time on Drop.
+    Purpose: shutdown() first closes admission, so a verb or a local read called from now on answers
+    SHUT_DOWN without reaching the C ABI, and waits for each admitted dispatch to register its
+    waiter and each admitted read to leave the C ABI. It then detaches callbacks with NULL (the pump
+    hands on and flushes what it accepted), closes the pending map so every outstanding waiter
+    answers SHUT_DOWN with its correlation id (their events leave on a blocking-pool worker, never
+    on this thread), and stops the core through CoreHandle's AtomicBool-guarded shutdown. A first
+    non-OK shutdown status is logged through LogSink and flushed right behind it, because the pump's
+    final flush came first and the composition root flushes only after Drained; when the drain
+    expired the pump may still hold a stalled writer, so the line and its flush are queued on the
+    blocking pool instead of blocking shutdown. One caller owns the order: an overlapping call waits
+    for it and returns the same outcome, so only the owner resolves waiters with SHUT_DOWN and never
+    before its pump drained, and a later call returns that outcome again, so a drain that expired is
+    never reported Drained. `_core_shutdown` never runs a second time on Drop.
 
     Returns: DeadlineExpired when the admitted dispatches and reads or the pump outlasted their
-    bound, which
-    the composition root's shutdown order reports; Drained otherwise. Every call returns the
-    owner's outcome.
+    bound, which the composition root's shutdown order reports; Drained otherwise. Every call
+    returns the owner's outcome.
 
     Created_on: 5th-Nov-2026
     Created_by: Rusty
@@ -1718,7 +1726,7 @@ impl CorePort for IncompatibleCore {
 check = """
 - Is there exactly one extern "C" block, in adapter.rs, hand-written and drift-checked?
 - Is the ABI version compared before _core_new, with CORE_INCOMPATIBLE on a mismatch?
-- Does every verb run on spawn_blocking and return through a oneshot?
+- Does every C ABI call run on spawn_blocking, with a oneshot under COMMAND_TIMEOUT_MS for the four network-backed verbs only, while the four bounded local reads block on their worker with no timer and the six unbound operations answer through the admission check?
 - Is every buffer released with _buf_free and every pending entry removed on completion, timeout or a dropped future (Registration), with SHUT_DOWN for the rest at shutdown?
 - Does shutdown close admission before it detaches the callbacks, so a verb or a local read refused with SHUT_DOWN never reaches the C ABI, and does every local read hold its admission guard across the C call?
 - Do approve_step and deny_step take DecideApprovalRecord as a by-value {c_prefix}_str_t of JSON whose bytes live through the call?

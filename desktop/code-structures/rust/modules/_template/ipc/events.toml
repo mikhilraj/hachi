@@ -32,7 +32,9 @@ bracket_style = "same_line"
 line_length = 100
 comment_before_each_field = true
 comment_before_each_method = true
-comment_style = "multi_line_block"  # the enum takes /* */; variants take /// (comment-conventions/formatting.toml [usage])
+# the enum takes /* */; variants take ///
+# (comment-conventions/formatting.toml [usage])
+comment_style = "multi_line_block"
 fields_before_methods = true
 private_after_public = false
 
@@ -107,7 +109,7 @@ description = "Builds the one completion event; the UI matches it by correlation
 name = "from_ack"
 visibility = "pub"
 signature = "pub fn from_ack(payload: &str) -> Option<Delivery>"
-description = "Delivery's one decoder: reads a DELIVERY_ACK_NAME payload that is exactly the object {\"id\":7,\"document\":2}, both non-negative integers; an array, a missing, extra or mistyped field, a negative or fractional number or a string is None, so a malformed acknowledgement releases nothing"
+description = "Delivery's one decoder: reads a DELIVERY_ACK_NAME payload that is exactly the object {\"id\":7,\"document\":2}, each member once and both non-negative integers, through a hand-written de::Visitor (StrictAck) that visits the members itself, because serde_json keeps the last of two members with one name and a derived reader also takes an array; an array, a missing, extra, repeated or mistyped member ({\"id\":\"bad\",\"id\":9,\"document\":3} included), a negative or fractional number or a string is None, so a malformed acknowledgement releases nothing"
 
 # ============================================================
 # DEPENDENCY INJECTION
@@ -127,9 +129,11 @@ constant and serialized envelope; no facade is involved.
 # ipc/events.rs imports shared_json_presentation for the derives and no tauri, core or OS type. The
 # one dependency on commands.rs is the Envelope type, which lives beside it.
 [imports]
-std = []
+std = [
+    "std::fmt",
+]
 external = [
-    "shared_json_presentation::{Deserialize, Serialize, Value, from_str}",
+    "shared_json_presentation::{Deserialize, Serialize, de, from_str}",
 ]
 crate = [
     "crate::ipc::commands::Envelope",
@@ -180,7 +184,9 @@ output_example = '''
 // Envelope<Event> { v, data }; the shell never emits an untyped name and the UI ignores one it
 // does not know.
 
-use shared_json_presentation::{Deserialize, Serialize, Value, from_str};
+use std::fmt;
+
+use shared_json_presentation::{Deserialize, Serialize, de, from_str};
 
 use crate::ipc::commands::Envelope;
 use crate::ipc::version::HelloPayload;
@@ -405,21 +411,72 @@ pub struct Delivery {
 }
 
 impl Delivery {
-    /// Reads one DELIVERY_ACK_NAME payload. Only an object with exactly the keys "id" and
-    /// "document", each a non-negative integer that fits u64, is a Delivery; an array, a missing,
-    /// extra or mistyped field, a negative or fractional number or a string is None, so a
-    /// malformed acknowledgement releases nothing.
+    /// Reads one DELIVERY_ACK_NAME payload. Only an object with exactly the members "id" and
+    /// "document", each once and each a non-negative integer that fits u64, is a Delivery; an
+    /// array, a missing, extra, repeated or mistyped member, a negative or fractional number or a
+    /// string is None, so a malformed acknowledgement releases nothing.
     pub fn from_ack(payload: &str) -> Option<Self> {
-        let Value::Object(fields) = from_str::<Value>(payload).ok()? else {
-            return None;
-        };
-        if fields.len() != 2 {
-            return None;
+        from_str::<StrictAck>(payload).ok().map(|ack| ack.0)
+    }
+}
+
+/// The member of a DELIVERY_ACK_NAME payload that carries Delivery::id.
+const ACK_ID_MEMBER: &str = "id";
+
+/// The member of a DELIVERY_ACK_NAME payload that carries Delivery::document.
+const ACK_DOCUMENT_MEMBER: &str = "document";
+
+/// The only members a DELIVERY_ACK_NAME payload may hold, in Delivery's field order.
+const ACK_MEMBERS: &[&str] = &[ACK_ID_MEMBER, ACK_DOCUMENT_MEMBER];
+
+/// The strict reader behind Delivery::from_ack. serde_json keeps the last of two members with one
+/// name and a derived reader also takes an array, so StrictAckVisitor reads the members itself.
+struct StrictAck(Delivery);
+
+impl<'de> Deserialize<'de> for StrictAck {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: de::Deserializer<'de>,
+    {
+        deserializer
+            .deserialize_map(StrictAckVisitor)
+            .map(StrictAck)
+    }
+}
+
+/// Visits the members of one acknowledgement object and refuses a repeated, unknown or missing
+/// member, or a value that is not a u64; any other JSON value, an array included, is refused.
+struct StrictAckVisitor;
+
+impl<'de> de::Visitor<'de> for StrictAckVisitor {
+    type Value = Delivery;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("an object with exactly the members id and document")
+    }
+
+    fn visit_map<A>(self, mut members: A) -> Result<Delivery, A::Error>
+    where
+        A: de::MapAccess<'de>,
+    {
+        let mut id = None;
+        let mut document = None;
+        while let Some(name) = members.next_key::<String>()? {
+            let (slot, member) = match name.as_str() {
+                ACK_ID_MEMBER => (&mut id, ACK_ID_MEMBER),
+                ACK_DOCUMENT_MEMBER => (&mut document, ACK_DOCUMENT_MEMBER),
+                _ => return Err(de::Error::unknown_field(&name, ACK_MEMBERS)),
+            };
+            if slot.is_some() {
+                return Err(de::Error::duplicate_field(member));
+            }
+            *slot = Some(members.next_value::<u64>()?);
         }
-        Some(Self {
-            id: fields.get("id")?.as_u64()?,
-            document: fields.get("document")?.as_u64()?,
-        })
+        match (id, document) {
+            (Some(id), Some(document)) => Ok(Delivery { id, document }),
+            (None, _) => Err(de::Error::missing_field(ACK_ID_MEMBER)),
+            (_, None) => Err(de::Error::missing_field(ACK_DOCUMENT_MEMBER)),
+        }
     }
 }
 

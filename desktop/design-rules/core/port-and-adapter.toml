@@ -59,7 +59,7 @@ verb = "encode the request (a record as UTF-8 JSON in a by-value {c_prefix}_str_
 records = "approve_step and deny_step take DecideApprovalRecord as JSON `{\"approval_id\":\"...\"}` in a {c_prefix}_str_t (never a const {c_prefix}_id_t *); the approval id's shape is checked first and re-rendered as the canonical hyphenated text"
 unbound = "a declared operation the linked core exports no verb for (place_hold, pay_fine, list_holds, cancel_hold, get_profile and update_profile today) answers CAPABILITY_UNSUPPORTED and calls nothing, and once shutdown closed admission it answers SHUT_DOWN like every bound operation (FakeCore answers the same); it is never mapped onto another verb such as create_task, whose kind is a loan kind"
 pending = "arm PendingMap::begin_dispatch() before a network-backed FFI call and PendingMap::begin_read() before a bounded local read, holding the read's guard across its C call (once shutdown closed admission either answers SHUT_DOWN and the C call never happens) and register id -> (CompletionKind, oneshot) inside spawn_blocking; the completion is decoded once, strictly, into the verb's declared return record (SessionRecord for verify_otp, LoginRecord with its string correlation_id for login, an approval with a decision that is one exact lowercase name, an empty result for sign_out) from result bytes copied unchanged, and the same result reaches the waiter and then the UI event, a shape mismatch (bytes that are not UTF-8, a positional array where a record is due) being INTERNAL for both; an early completion is buffered unemitted in its place, holding every later event, progress and notices included, until registration and dropped if no waiter registers before the last dispatch ends; a failed OPERATION_COMPLETED preserves its registry error code; the verb's future holds the returned Registration, so a dropped future removes its waiter, and shutdown first closes dispatch admission and waits for the admitted dispatches to register, then closes the map, resolving every outstanding waiter with SHUT_DOWN"
-timeout = "await the oneshot with COMMAND_TIMEOUT_MS (provisional 30 s) [confirm] (S-25); on timeout the Registration removes the entry and the verb returns Unavailable"
+timeout = "a network-backed verb (login, verify_otp, sign_out, decide_approval) awaits its oneshot with COMMAND_TIMEOUT_MS (provisional 30 s) [confirm] (S-25), from the moment the FFI call has returned its correlation id and the waiter is registered; on timeout the Registration removes the entry and the verb returns Unavailable. A bounded local read (list_loans, get_loan, list_fines, export_logs) has no oneshot and no timer: it blocks on its spawn_blocking worker until the C call returns. An unbound operation answers through the admission check with no C call"
 error_detail = "read {c_prefix}_last_error_detail once, on the same spawn_blocking thread, before it returns; INVALID_ARGUMENT keeps both its registry code (for example INVALID_CONFIG) and its field"
 local_id = "a bounded local read mints its correlation id at entry from CabiConfig's id source (platform::keyring::random_correlation_id, a random version-4 UUID per read) and attaches it to every failure and its log line; a process-local counter would repeat ids across restarts"
 free = "release every {c_prefix}_buf_t with _buf_free on the same thread; a leaked buffer is a test failure"
@@ -74,11 +74,11 @@ no_serde = "json.rs names shared_json_infrastructure, never serde or serde_json 
 [handle]
 type = "CoreHandle { ptr: NonNull<{c_prefix}_core_t>, shutdown: AtomicBool, abi: HandleAbi, retained: Mutex<Vec<Arc<CallbackSink>>> }"
 traits = "Send + Sync; not Clone; as_ptr is pub(crate)"
-drop = "_core_shutdown then _core_free, once; CoreHandle::shutdown() returns Option<{c_prefix}_status_t> so CabiCore::shutdown logs a non-OK status via LogSink before state.log().flush(), while Drop calls let _ = self.shutdown() without logging and always runs _core_free"
+drop = "_core_shutdown then _core_free, once; CoreHandle::shutdown() returns Option<{c_prefix}_status_t> so CabiCore::shutdown logs a non-OK status via LogSink and flushes the LogSink right behind it (the pump's final flush came first; after an expired drain both are queued on the blocking pool), while Drop calls let _ = self.shutdown() without logging and always runs _core_free"
 null = "a null pointer is CoreError::Internal at construction"
 
 [threading]
-spawn_blocking = "every verb runs on the Tauri runtime's blocking pool; no verb on the UI thread"
+spawn_blocking = "every C ABI call, a verb or a bounded local read, runs on the Tauri runtime's blocking pool; none on the UI thread"
 one_runtime = "the Tauri runtime is the only one; no tokio Runtime is built"
 no_callback_call = "a callback never calls a verb; a re-entrant call is refused with CONFLICT"
 lock = "the pending map's lock is never held across an await"
@@ -96,7 +96,7 @@ cancellation = "a test drops an accepted verb's future and asserts the pending m
 check = """
 - Is CorePort one method per command, with no generic execute?
 - Is there exactly one extern "C" block, in adapter.rs?
-- Does every verb run on spawn_blocking and return through a oneshot?
+- Does every C ABI call run on spawn_blocking, with a oneshot under COMMAND_TIMEOUT_MS for the four network-backed verbs only, while a bounded local read returns from its worker with no timer?
 - Is the ABI version compared before _core_new, with CORE_INCOMPATIBLE on a mismatch?
 - Is every buffer released with _buf_free and every pending entry removed, a dropped future and shutdown included?
 - Does a record cross as JSON in a {c_prefix}_str_t, and does an unbound operation answer CAPABILITY_UNSUPPORTED without a C call?
@@ -192,7 +192,7 @@ read_first = [
 ]
 do = [
   "add the CorePort method, the adapter verb and the header declaration together",
-  "run every verb on spawn_blocking and return through a oneshot",
+  "run every C ABI call on spawn_blocking; return a network-backed verb through a oneshot under COMMAND_TIMEOUT_MS and a bounded local read from its worker, with no timer",
   "free every buffer and remove every pending entry",
 ]
 never = [
