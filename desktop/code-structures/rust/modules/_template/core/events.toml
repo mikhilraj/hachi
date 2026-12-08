@@ -834,17 +834,23 @@ impl PendingMap {
 
     /// Hands the ready events at the front of the order to a Tauri blocking-pool worker, the one
     /// way a verb's registration, abort or cancellation and the shutdown thread release events, so
-    /// none of them waits on the EventSink. Nothing starts while another thread emits, which takes
-    /// them too, or while nothing is ready; if no worker starts the events stay queued, and the
-    /// pump's next drain() or its final wait_delivered() emits them.
+    /// none of them waits on the EventSink. Wakes wait_delivered() whenever emitting has stopped
+    /// and the order is empty; does nothing while another thread emits or an unready entry leads.
     fn drain_on_worker(&self) {
         {
             let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if state.emitting {
+                return;
+            }
+            if state.outbound.is_empty() {
+                self.idle.notify_all();
+                return;
+            }
             let ready = matches!(
                 state.outbound.front(),
                 Some(Outbound::Ready(_) | Outbound::Ui(_))
             );
-            if state.emitting || !ready {
+            if !ready {
                 return;
             }
         }
@@ -882,12 +888,26 @@ impl PendingMap {
     /// Waits until the EventSink has received every event the order took: nothing is held or
     /// ready and no thread is emitting a batch. PumpTask::run calls it after its last record, so
     /// close() reports Drained only once the events a dispatch worker is still emitting have left;
-    /// it first emits what is ready itself, so an event no worker took still leaves.
+    /// when ready entries sit un-emitted while no thread emits, it drains them first.
     fn wait_delivered(&self) {
-        self.drain();
-        let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let undelivered = |state: &mut PendingState| state.emitting || !state.outbound.is_empty();
-        drop(self.idle.wait_while(state, undelivered));
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if !state.emitting
+                && matches!(
+                    state.outbound.front(),
+                    Some(Outbound::Ready(_) | Outbound::Ui(_))
+                )
+            {
+                drop(state);
+                self.drain();
+                state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                continue;
+            }
+            if !state.emitting && state.outbound.is_empty() {
+                return;
+            }
+            state = self.idle.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
     }
 }
 
