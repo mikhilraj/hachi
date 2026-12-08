@@ -132,6 +132,7 @@ type CallScope = {
  * Properties:
  * - `request`: api-client's request; a storage failure in its own gate rejects it with that error
  * - `requestPage`: api-client's requestPage, rejecting with the same gate storage failure
+ * - `openStream`: rejects at once with ApiError.aborted(), before it reads its request or signal
  *
  * Invariants:
  * The gate still aborts the attempt, so a storage failure sends nothing and is never retried. Only
@@ -141,7 +142,8 @@ type CallScope = {
  * `aborted`. No client receives a caller signal, so api-client never composes one with
  * AbortSignal.any, which Firefox 115 and Safari 16.4 lack: each call links its caller and the
  * generation by hand and removes both listeners when it settles. The background opens no stream
- * (D39), so openStream refuses before any read or send.
+ * (D39), so openStream rejects before any read, signal link or send, and a caller signal never
+ * reaches the AbortSignal.any in api-client's stream path.
  *
  * Created_on: 5th-Nov-2026
  * Created_by: Rusty
@@ -156,7 +158,7 @@ class GateAwareApiClient extends ApiClient {
   /** Builds the short-lived client one call runs on, its fetch bound to that call's scope. */
   readonly #clientFor: (scope: CallScope) => ApiClient;
 
-  /** Keeps the shared settings and gate; this client's own fetch serves only openStream. */
+  /** Keeps the shared settings and gate; this client's own fetch is a refusing backstop. */
   public constructor(settings: ClientSettings, beforeFetch: () => Promise<boolean>) {
     super({ ...settings, fetch: refuseStream });
     this.#clientFor = (scope) =>
@@ -176,6 +178,11 @@ class GateAwareApiClient extends ApiClient {
   public override requestPage<T>(request: Parameters<ApiClient["requestPage"]>[0]) {
     const { signal, ...unsignalled } = request;
     return this.#call(signal, (client) => client.requestPage<T>(unsignalled));
+  }
+
+  /** Refuses at once: the background opens no stream (D39), so nothing is read, linked or sent. */
+  public override openStream(): Promise<Response> {
+    return Promise.reject(ApiError.aborted());
   }
 
   /** Runs one call: its caller's abort wins at once, then a gate failure its own attempt met. */
@@ -260,7 +267,7 @@ function isAbortError(error: unknown): boolean {
   return error instanceof DOMException && error.name === "AbortError";
 }
 
-/** The background opens no stream (D39), so the fetch only openStream reaches always refuses. */
+/** The outer client's fetch: every call runs on its own client or refuses, so it sends nothing. */
 function refuseStream(): Promise<Response> {
   return Promise.reject(new DOMException("The background opens no stream", "AbortError"));
 }
@@ -429,6 +436,7 @@ of racing them; an attempt past the deadline aborts unsent once the gate expired
 an attempt whose device ID read or gate met a storage failure aborts unsent and rejects its call
 with that storage error. Each call links its caller's signal by hand and hands api-client none,
 because Firefox 115 and Safari 16.4 lack the AbortSignal.any that api-client would compose it with.
+The background opens no stream, so openStream rejects at once and never reaches that composition.
 
 ## Provides
 - `createApiClient`: the one ApiClient construction backgroundSession calls once per wake
@@ -556,6 +564,7 @@ type CallScope = {
  * Properties:
  * - `request`: api-client's request; a storage failure in its own gate rejects it with that error
  * - `requestPage`: api-client's requestPage, rejecting with the same gate storage failure
+ * - `openStream`: rejects at once with ApiError.aborted(), before it reads its request or signal
  *
  * Invariants:
  * The gate still aborts the attempt, so a storage failure sends nothing and is never retried. Only
@@ -565,7 +574,8 @@ type CallScope = {
  * `aborted`. No client receives a caller signal, so api-client never composes one with
  * AbortSignal.any, which Firefox 115 and Safari 16.4 lack: each call links its caller and the
  * generation by hand and removes both listeners when it settles. The background opens no stream
- * (D39), so openStream refuses before any read or send.
+ * (D39), so openStream rejects before any read, signal link or send, and a caller signal never
+ * reaches the AbortSignal.any in api-client's stream path.
  *
  * Created_on: 5th-Nov-2026
  * Created_by: Rusty
@@ -580,7 +590,7 @@ class GateAwareApiClient extends ApiClient {
   /** Builds the short-lived client one call runs on, its fetch bound to that call's scope. */
   readonly #clientFor: (scope: CallScope) => ApiClient;
 
-  /** Keeps the shared settings and gate; this client's own fetch serves only openStream. */
+  /** Keeps the shared settings and gate; this client's own fetch is a refusing backstop. */
   public constructor(settings: ClientSettings, beforeFetch: () => Promise<boolean>) {
     super({ ...settings, fetch: refuseStream });
     this.#clientFor = (scope) =>
@@ -600,6 +610,11 @@ class GateAwareApiClient extends ApiClient {
   public override requestPage<T>(request: Parameters<ApiClient["requestPage"]>[0]) {
     const { signal, ...unsignalled } = request;
     return this.#call(signal, (client) => client.requestPage<T>(unsignalled));
+  }
+
+  /** Refuses at once: the background opens no stream (D39), so nothing is read, linked or sent. */
+  public override openStream(): Promise<Response> {
+    return Promise.reject(ApiError.aborted());
   }
 
   /** Runs one call: its caller's abort wins at once, then a gate failure its own attempt met. */
@@ -684,7 +699,7 @@ function isAbortError(error: unknown): boolean {
   return error instanceof DOMException && error.name === "AbortError";
 }
 
-/** The background opens no stream (D39), so the fetch only openStream reaches always refuses. */
+/** The outer client's fetch: every call runs on its own client or refuses, so it sends nothing. */
 function refuseStream(): Promise<Response> {
   return Promise.reject(new DOMException("The background opens no stream", "AbortError"));
 }
@@ -1089,9 +1104,9 @@ from the expiry alarm and from verify, an alarm expiry without the API base URL,
 failure, a gate storage failure reaching only its own caller as STORAGE_UNAVAILABLE even beside a
 call that shares its correlation id and after expiry's own clear or marker write failed, an
 AbortError from a preflight read and a caller abort during a failing preflight read staying aborted,
-per-call signals linked by hand with AbortSignal.any absent, a caller abort during a Retry-After
-wait, a cold status read, a bearer without a deadline, an empty session area, fresh sign-in and
-explicit sign-out.
+per-call signals linked by hand with AbortSignal.any absent, a stream refused before its signal is
+read, a caller abort during a Retry-After wait, a cold status read, a bearer without a deadline, an
+empty session area, fresh sign-in and explicit sign-out.
 
 ## Provides
 - The 401 ordering cases for the session owner's queue, its settled hook and its expiry gate
@@ -1100,6 +1115,7 @@ explicit sign-out.
 - The per-attempt gate cases: a held client and a retry past the deadline abort before the network
 - The gate failure cases: a storage failure rejects only its own call; an AbortError stays aborted
 - The signal cases: each call links its caller by hand, without AbortSignal.any, leaving no listener
+- The stream case: openStream rejects at once, before it reads its signal, so it never sends
 - The transport-free expiry cases: the alarm expires a session with no API base URL and logs once
 
 ## Architecture Layer: tests
@@ -1887,6 +1903,31 @@ describe("backgroundSession and a 401", () => {
     }
   });
 
+  it("refuses a stream before reading its signal when AbortSignal.any is absent", async () => {
+    const any = Object.getOwnPropertyDescriptor(AbortSignal, "any");
+    Reflect.deleteProperty(AbortSignal, "any");
+
+    try {
+      expect(Reflect.has(AbortSignal, "any")).toBe(false);
+      const owner = await openOwner();
+      const client = await owner.apiClient();
+      const caller = new AbortController();
+      const stream = client.openStream({
+        path: PATH_LOANS,
+        accept: "text/event-stream",
+        correlationId: "test-stream-id",
+        signal: caller.signal,
+      });
+
+      await expect(stream).rejects.toMatchObject({ kind: "aborted" });
+      expect(sent).toEqual([]);
+      expect(getEventListeners(caller.signal, "abort")).toHaveLength(0);
+      expect(getEventListeners(client.generationSignal, "abort")).toHaveLength(0);
+    } finally {
+      if (any !== undefined) Object.defineProperty(AbortSignal, "any", any);
+    }
+  });
+
   it("rejects at once when its caller aborts a Retry-After wait, leaving no listener", async () => {
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
     vi.setSystemTime(NOW_MS);
@@ -2088,5 +2129,6 @@ check = '''
 ✅ Does every request send credentials: omit and the wire headers?
 ✅ Is a POST left to api-client's one Idempotency-Key owner?
 ✅ Is there no stream, no cookie and no second fetch?
+✅ Does openStream reject at once, before it reads its request or signal?
 ✅ The TSDoc sections present in order, the stakeholder include last?
 '''
