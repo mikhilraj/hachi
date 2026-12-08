@@ -146,19 +146,19 @@ def _cancel_requested() -> bool:
 
 
 def _retrieve(task: asyncio.Task[None]) -> None:
-    """Reads an ended task's outcome, so a failure it ended with is never reported unretrieved."""
+    """Reads an ended task's outcome, so no failure goes unretrieved."""
     if not task.cancelled():
         task.exception()
 
 
 async def _wait_until(moment: float, tasks: Sequence[asyncio.Task[None]]) -> None:
-    """Waits for tasks to end on their own, but no later than the event-loop time moment."""
+    """Waits for tasks to end on their own, but no later than the loop time moment."""
     if tasks:
         await asyncio.wait(tasks, timeout=max(0.0, moment - asyncio.get_running_loop().time()))
 
 
 async def _cancel_by(deadline: float, tasks: Sequence[asyncio.Task[None]]) -> None:
-    """Cancels what still runs, aborts what still unwinds at the deadline, then collects it all.
+    """Cancels what runs, aborts what unwinds at the deadline, then collects it all.
 
     A task already being cancelled is not asked again before the deadline, so its own cleanup
     runs. From the deadline on, a task still unwinding is cancelled again on every event-loop pass,
@@ -187,19 +187,73 @@ async def _cancel_by(deadline: float, tasks: Sequence[asyncio.Task[None]]) -> No
 
 
 class MediaSessionService:
-    """Runs the media-session use cases of one call.
+    """Runs the media-session use cases: start, stop, relay and shutdown.
 
-    The service owns no transport: attaching the media leg, starting the speech leg and emitting a
-    transcript segment are calls on ports, so the same code runs against a fake in pytest and
-    against the real clients in a deployment (L-92).
+    Purpose:
+        One instance per process owns the use cases of every media session: start_session opens a
+        call's media and speech legs, stop_session drains and closes one session, relay_segment
+        forwards one transcript segment and shutdown fails and releases every session at process
+        exit. The routes call start and stop, each relay task calls relay_segment and the lifespan
+        calls shutdown. It does no media work, calls no provider or HTTP client, decides no business
+        rule and persists nothing; one service holds every use case because they share the registry
+        and the leg tracking.
 
-    Args:
-        registry: The in-memory registry of live sessions; it holds the lifecycle rules.
-        transport: The telephony media leg.
-        speech: The speech leg attached to that media leg.
-        backend: The port that forwards a transcript segment and a lifecycle event to the backend.
-        clock: The only source of time in the layer.
-        session_limit: The open-session bound, from Settings.worker_session_limit.
+    Use Case Responsibilities:
+        - Start: answer the call's existing session, or open media then speech and emit opened
+        - Stop: drain the relay, release speech then media, close the session and emit closed
+        - Relay: forward each transcript segment to the backend unread, in step order
+        - Fail: mark the session FAILED, emit failed once and release every attached leg
+        - Shut down: fail every non-terminal session and end every tracked task by one deadline
+
+    Ports And Collaborators:
+        - `registry` (SessionRegistry): the session store and the one transition table
+        - `transport` (MediaTransportPort): attach and detach the telephony media leg
+        - `speech` (SpeechPort): start and stop the speech leg and stream its segments
+        - `backend` (BackendEventPort): post one transcript segment or lifecycle event
+        - `clock` (ClockPort): now_ms(), the only time source for a transition
+        - `session_limit` (int): the admission bound, from Settings.worker_session_limit
+
+    Workflow Description:
+        A start registers the call, attaches media, starts speech, activates the session, emits
+        opened and starts the relay. A stop drains the relay, moves the session to STOPPING,
+        releases speech then media, closes it and emits closed. A failure marks the session FAILED,
+        emits failed and releases what attached; shutdown does that for every non-terminal session.
+
+    Error Handling:
+        A failed attach or speech start is raised as the port's own PortError once every attached
+        leg is released and the session is FAILED (L-126(3)). A failed release is logged instead and
+        keeps its leg tracked, holding an admission slot, and a failed lifecycle webhook is logged
+        and dropped (L-126(4)).
+
+    Ordering And Consistency:
+        The registry is the only session state. A check and the transition it guards run with no
+        await between them, and the service re-reads the session after each await, so a concurrent
+        stop or shutdown is answered, never overwritten. Media attaches before speech and the legs
+        release in reverse order; nothing is persisted, so a restart loses every session.
+
+    Redaction Handoff:
+        A segment is handed to backend.transcript_segment unread and dropped; one still queued when
+        a relay is cut off is discarded unread and only counted (L-136). The service keeps no
+        transcript, logs none and calls no model (L-111).
+
+    Concurrency And Threading:
+        One asyncio event loop runs every method and no thread is used. Each live session has one
+        relay task and one producer task, and every leg release and lifecycle delivery is a tracked
+        task, so a stop racing shutdown awaits the same release; no lock is held across an await.
+
+    Cancellation And Shutdown:
+        A cancelled start or stop releases what attached, marks the session FAILED and re-raises.
+        Shutdown marks every non-terminal session FAILED before its first await, then releases legs,
+        cancels relays and deliveries and collects every outcome by one deadline (L-127(4)).
+
+    Testing Support:
+        The tests build it over the conftest fakes FakeMediaTransport, FakeSpeech,
+        RecordingTranscriptSink and FrozenClock, with no provider and no socket; the fakes record
+        every call and gate or fail a leg, so each race and failure path has a deterministic test.
+
+    Architecture Layer: Application
+
+    Bounded Context: Media Session
     """
 
     def __init__(
@@ -258,24 +312,71 @@ class MediaSessionService:
     ) -> MediaSession:
         """Starts the media and speech legs of one call and emits opened once.
 
-        A retried start for the same call_id answers the existing starting, live, stopping or
-        terminal session instead of opening a second leg (L-124, L-127(1)). A start that loses a
-        race with a stop answers that terminal view, never an error (L-127(2)).
+        Purpose:
+            The method runs the start use case for one backend call. It answers any session the call
+            already holds instead of opening a second leg (L-124, L-127(1)); otherwise it registers
+            the call, opens its legs, emits opened and starts the transcript relay. A start that
+            loses a race with a stop answers that view, never an error (L-127(2)).
 
         Args:
-            call_id: The backend's call session id.
-            correlation_id: The id the backend sent in HEADER_CORRELATION_ID.
-            language: The BCP-47 transcription language the speech calls use.
-            stream_url: The telephony media endpoint to attach to.
+            call_id (CallSessionId): the backend's call session id, validated by the route schema.
+            correlation_id (CorrelationId): the id the backend sent in HEADER_CORRELATION_ID.
+            language (str): the BCP-47 tag the speech leg uses, validated by the route schema.
+            stream_url (str): the telephony media endpoint the media leg attaches to.
 
         Returns:
-            The new live session, the terminal view a stop produced during the opened wait, or the
-            call's existing or terminal session, carrying the worker-minted MediaSessionId.
+            MediaSession: the LIVE session, the call's existing session in any state, or the view a
+            stop produced while it ran; it carries the worker-minted id.
 
         Raises:
-            SessionLimitReachedError: The live sessions and the sessions still holding an
-                unreleased leg already fill the session limit.
-            PortError: A port failed while a leg was being opened; the session is failed first.
+            SessionLimitReachedError: live, opening and unreleased-leg sessions fill session_limit.
+            PortError: the media attach or the speech start failed; every attached leg is released
+                and the session is FAILED before the error propagates.
+
+        Workflow Orchestration:
+            (1) Answer the call's existing session, if any. (2) Refuse when _held_count reaches
+            session_limit. (3) Register the STARTING session. (4) Attach media, start speech and
+            activate the session, answering a stop that won meanwhile. (5) Emit opened as a tracked
+            task and wait for it at most LIFECYCLE_ANSWER_WAIT_SECONDS, [confirm] (L-134).
+            (6) Re-read the session: answer a stop's view, or start the relay and answer the LIVE
+            view.
+
+        Port And Domain Coordination:
+            It awaits transport.attach, then speech.start, then backend.session_lifecycle for
+            opened; one clock.now_ms reading stamps registration, activation and the event. It
+            decides nothing about what the call means, because that is the backend's decision.
+
+        Side Effects:
+            Both legs are open, a LIVE session is registered, opened was sent, media_session_opened
+            was logged and the relay runs. A failure releases the attached legs and leaves one
+            FAILED session and one failed event.
+
+        Error Handling:
+            A media or speech failure releases every attached leg, marks the session FAILED, sends
+            failed and re-raises the port's error (L-126(3)); a failed release is logged and its leg
+            stays tracked. A failed opened delivery is logged and dropped (L-126(4)). A cancellation
+            runs the same cleanup and is re-raised.
+
+        Idempotency And Retries:
+            A retried start for the same call_id answers that call's session in any state and opens
+            no second leg (L-124, L-127(1)). The service retries no attach and no speech start; each
+            is one HttpClient request, retried only within MAX_ATTEMPTS.
+
+        Concurrency:
+            A coroutine on the one event loop: find_by_call and open run with no await between them,
+            so two starts for one call never both register.
+
+        Performance Characteristics:
+            One attach and one speech start, each bounded by HTTP_TIMEOUT_SECONDS and MAX_ATTEMPTS,
+            and at most LIFECYCLE_ANSWER_WAIT_SECONDS waiting for opened.
+
+        Testing Support:
+            Over the conftest fakes, tests prove a retried start returns the same session, a speech
+            failure after attach releases the media leg and frees the slot, and a stop that wins the
+            opened wait is answered with its view and no relay started.
+
+        Visibility:
+            Public: the start route calls it; its private helpers are tested through it.
         """
         existing = self._registry.find_by_call(call_id=call_id)
         if existing is not None:
@@ -335,28 +436,70 @@ class MediaSessionService:
     async def stop_session(self, *, session_id: MediaSessionId) -> MediaSession:
         """Stops one media session by its worker-minted id; a repeated stop is idempotent.
 
-        A stop of a stopping session answers its stopping view; the backend re-sends the same
-        idempotent stop with the L-135 backoff until it sees a terminal answer, and any stop 404 is
-        done because a restart holds no session. A stop of a starting session marks it failed,
-        releases whatever attached and answers the failed view (L-126(2)). A release failure still
-        leaves the session FAILED, but its unreleased leg holds an admission slot until a release
-        succeeds (L-126(3)). A stop waits for its closed or
-        failed delivery only up to LIFECYCLE_ANSWER_WAIT_SECONDS, [confirm] (L-134), then answers
-        its terminal view while the tracked delivery continues. A live stop stops taking new
-        segments, drains what is already queued for at most RELAY_DRAIN_SECONDS, then cancels the
-        relay and reports the number still dropped (L-136). A stop that raced another stop for the
-        same live session re-reads the session after the drain, so both calls answer 200 with the
-        STOPPING or terminal view instead of raising.
+        Purpose:
+            The method runs the stop use case for one worker-minted id. A live session stops taking
+            segments, drains its queue, releases its legs and closes; a starting session is failed
+            and released instead (L-126(2)); a stopping or terminal session answers its current
+            view, so a repeated stop changes nothing (L-127(1)).
 
         Args:
-            session_id: The worker-minted media session id returned by the start call.
+            session_id (MediaSessionId): the worker-minted id that start_session returned.
 
         Returns:
-            The closed session, the remembered terminal view (closed or failed), or the
-            stopping view.
+            MediaSession: the CLOSED view; a FAILED view when the session was starting, a release
+            failed or shutdown failed it first; the remembered terminal view of a repeated stop; or
+            the STOPPING view while another stop runs.
 
         Raises:
-            SessionNotFoundError: No session has this worker-minted id, including an evicted one.
+            SessionNotFoundError: no session has this id, an evicted one included; the backend
+                treats that 404 as done, because a restart holds no session (L-126).
+
+        Workflow Orchestration:
+            (1) Read the session and answer a terminal or STOPPING view as it is. (2) Fail a
+            STARTING session through _fail_session. (3) Drain the relay: take no new segment, then
+            deliver the queue for at most RELAY_DRAIN_SECONDS (L-136). (4) Re-read and answer any
+            view another stop or shutdown produced. (5) Move to STOPPING, release speech then media,
+            close, emit closed and wait for it at most LIFECYCLE_ANSWER_WAIT_SECONDS,
+            [confirm] (L-134).
+
+        Port And Domain Coordination:
+            It awaits the relay drain, then speech.stop and transport.detach through the shared leg
+            releases, then backend.session_lifecycle for closed or failed; clock.now_ms stamps
+            STOPPING and CLOSED. It decides no business rule.
+
+        Side Effects:
+            The relay is drained or cut off, both legs are released, the session is CLOSED, closed
+            was sent and one media_session_closed line carries dropped_segments. A failed release
+            leaves the session FAILED and its leg tracked, holding an admission slot (L-126(3)).
+
+        Error Handling:
+            A release failure ends the session FAILED, logs media_session_release_failed and sends
+            failed instead of closed (L-126(3)); a failed closed delivery is logged and dropped
+            (L-126(4)). A cancellation during the drain or a release fails the session, then is
+            re-raised.
+
+        Idempotency And Retries:
+            A repeated stop of a known id answers the remembered terminal view with no second detach
+            or event (L-127(1)); a stop during another stop answers STOPPING, and the backend
+            repeats it with the L-135 backoff until it sees a terminal view.
+
+        Concurrency:
+            A coroutine on the one event loop. It re-reads the session after the drain, so two stops
+            that both saw LIVE both answer a view, and a stop racing shutdown awaits shutdown's own
+            release of each leg instead of starting a second one.
+
+        Performance Characteristics:
+            At most RELAY_DRAIN_SECONDS of draining, one speech stop and one detach bounded by the
+            HTTP constants, and at most LIFECYCLE_ANSWER_WAIT_SECONDS waiting for closed.
+
+        Testing Support:
+            Over the conftest fakes, tests prove a stop delivers the queued segments before the legs
+            close, a failed detach ends the session FAILED with its slot still held, and two stops
+            that both saw LIVE both answer a view.
+
+        Visibility:
+            Public: the stop route calls it, and the relay calls it when the provider closes the
+            stream.
         """
         held = self._registry.get(session_id=session_id)
         if held.state in TERMINAL_STATES:
@@ -429,27 +572,73 @@ class MediaSessionService:
         return closed
 
     async def shutdown(self, *, deadline: float | None = None) -> None:
-        """Fails every non-terminal session at once, then ends all it tracks by one deadline.
+        """Fails every non-terminal session, then ends all it tracks by one deadline.
 
-        Every relay and its producer is cancelled first, so no reader is left on a leg, and every
-        tracked leg starts its own release in that same step: a stalled speech stop, even one a
-        provider close is already waiting on, never holds back a media detach, and a leg whose
-        release fails is retried once on its own while time is left. From that step shutdown owns
-        each of those legs: its task for the leg alone holds the retry, and a stop or a failed
-        session's wait consumes that task's outcome instead of starting a release, so no leg is
-        detached more than twice. Every non-terminal session is then marked FAILED and its failed
-        delivery started before anything is awaited, so a grace that runs out never leaves a
-        session live (L-127(4)). The releases, their retries and the failed deliveries may end on
-        their own until the last SHUTDOWN_CANCEL_SHARE of the SHUTDOWN_GRACE_SECONDS grace. Then
-        every release, relay and lifecycle delivery still running is cancelled, so its cleanup has
-        that reserve; from the deadline on, each wait one still makes is aborted, and every outcome
-        is read before the HTTP client closes (L-126(4), L-127(4)). One that outlasts every abort
-        stays tracked until it ends, so a later shutdown joins it instead of starting another.
+        Purpose:
+            The method runs the process-exit use case before the lifespan closes the HTTP owner.
+            Every non-terminal session is marked FAILED, its failed delivery started, before the
+            first await, so a grace that runs out never leaves a session live (L-127(4)); every
+            relay, leg release and lifecycle delivery then ends by one deadline.
 
         Args:
-            deadline: The absolute event-loop time by which all of it ends; the lifespan passes the
-                one it also gives the HTTP owner's close, and None counts SHUTDOWN_GRACE_SECONDS
-                from now.
+            deadline (float | None): the event-loop time by which everything ends; the lifespan
+                passes the one it gives the HTTP owner's close, and None means
+                SHUTDOWN_GRACE_SECONDS from now.
+
+        Returns:
+            None: the method returns once every tracked task has ended or was aborted at the
+            deadline; a task that swallows every abort stays tracked, so a later shutdown joins it.
+
+        Raises:
+            None: every relay, release and delivery outcome is collected, and a failed release or
+                delivery is logged; nothing is raised.
+
+        Workflow Orchestration:
+            (1) Set cancel_at, which keeps the last SHUTDOWN_CANCEL_SHARE of the grace before the
+            deadline. (2) Abort every relay and its producer. (3) Start or join every tracked leg's
+            release, each with one retry before cancel_at. (4) Mark every non-terminal session
+            FAILED, start its failed delivery and release its legs until cancel_at. (5) Wait for the
+            releases until cancel_at, then cancel what still runs and abort it from the deadline on.
+            (6) Untrack every relay pair that has ended.
+
+        Port And Domain Coordination:
+            It reaches the ports only through the shared leg releases (speech.stop, then
+            transport.detach) and the tracked failed deliveries (backend.session_lifecycle);
+            clock.now_ms stamps each FAILED transition and the event loop's clock sets the deadline.
+
+        Side Effects:
+            Every session ends FAILED with one failed event started, every relay is cancelled with
+            its queue discarded unread, and every leg is released or stays tracked after its one
+            retry. A failed release is logged as media_session_release_failed.
+
+        Error Handling:
+            Errors are collected, never raised: a failed release is logged and its leg stays
+            tracked, a failed delivery is logged and dropped (L-126(4)), and every outcome is read
+            so none goes unretrieved. A task that swallows every cancellation is left to end on its
+            own.
+
+        Idempotency And Retries:
+            A second shutdown fails nothing twice and joins any leg release the first left running,
+            so overlapping shutdowns never detach a leg a third time (L-127(4)). Each leg gets one
+            retry, started only before cancel_at.
+
+        Concurrency:
+            A coroutine on the one event loop that may run while starts and stops are in flight: a
+            stop racing it awaits shutdown's own release task for a leg, so no leg is released twice
+            at once.
+
+        Performance Characteristics:
+            Bounded by the deadline, SHUTDOWN_GRACE_SECONDS from the call by default; the last
+            SHUTDOWN_CANCEL_SHARE of that grace is the reserve for cancellation and cleanup.
+
+        Testing Support:
+            Over gated fakes, tests prove every non-terminal session is failed, three hung legs end
+            under one deadline, a release that swallows every cancellation does not hold shutdown,
+            and overlapping shutdowns never detach a leg a third time.
+
+        Visibility:
+            Public: the lifespan in main.py calls it, then closes the HTTP owner by the same
+            deadline.
         """
         if deadline is None:
             deadline = asyncio.get_running_loop().time() + SHUTDOWN_GRACE_SECONDS
@@ -483,16 +672,66 @@ class MediaSessionService:
     ) -> None:
         """Forwards one transcript segment to the backend unread.
 
-        The segment is handed to the backend event port and dropped here: the worker keeps no
-        transcript, logs none and calls no model with it (L-111).
+        Purpose:
+            The method relays one transcript segment of a session to the backend: it reads the
+            session's ids from the registry and hands the segment to backend.transcript_segment. The
+            relay task calls it once per queued segment, in order, and the segment is never read,
+            stored or logged here (L-111).
 
         Args:
-            session_id: The live session the segment belongs to.
-            segment: The transcribed text and its ordering metadata.
+            session_id (MediaSessionId): the session the segment belongs to.
+            segment (TranscriptSegment): the speech leg's text with its step index and final flag.
+
+        Returns:
+            None: the method returns once the backend port accepted the segment, and it keeps
+            nothing of the segment afterwards.
 
         Raises:
-            SessionNotFoundError: No live session has this id.
-            PortError: The sink refused the segment.
+            SessionNotFoundError: no session has this id, an evicted one included.
+            PortError: the backend webhook failed after the HTTP owner's retries; the relay task
+                then fails the session.
+
+        Workflow Orchestration:
+            (1) Read the session with registry.get, which raises for an unknown or evicted id.
+            (2) Await backend.transcript_segment with the session's call_id, media session id and
+            correlation id and the segment itself. (3) Return, leaving the segment to be dropped.
+            There is no early return, no second port call and no state change.
+
+        Port And Domain Coordination:
+            One call, backend.transcript_segment, on the BackendEventPort the signed webhook client
+            implements. The method builds no model and decides nothing about the text, because what
+            a segment means is the backend's decision.
+
+        Side Effects:
+            One signed transcript webhook leaves the worker carrying the segment. No log line, no
+            registry write and no copy of the text is made, and the segment is dropped as soon as
+            the call returns.
+
+        Error Handling:
+            SessionNotFoundError and the port's PortError propagate unchanged; the method catches
+            nothing. The relay task that called it logs only the error code and fails the session
+            through the one failure path (L-130(2)).
+
+        Idempotency And Retries:
+            Not idempotent: each call posts the segment once more. The HTTP owner retries a failed
+            post within MAX_ATTEMPTS under one delivery id, so the backend can drop a repeat.
+
+        Concurrency:
+            A coroutine on the one event loop. A session's relay task calls it for one segment at a
+            time, so that session's segments are posted in order; sessions post in parallel.
+
+        Performance Characteristics:
+            One webhook post per segment, bounded by HTTP_TIMEOUT_SECONDS and MAX_ATTEMPTS; nothing
+            of the segment is kept.
+
+        Testing Support:
+            Tests prove each speech segment reaches RecordingTranscriptSink with its step index, in
+            order, and that a failed transcript webhook fails the session and releases both legs
+            through the relay task's failure path.
+
+        Visibility:
+            Public: each session's relay task calls it, so the one relay use case has one entry
+            point.
         """
         live = self._registry.get(session_id=session_id)
         await self._backend.transcript_segment(
@@ -549,7 +788,7 @@ class MediaSessionService:
             self._opening.discard(media_session_id)
 
     async def _release_if_terminal(self, session: MediaSession) -> MediaSession | None:
-        """Detaches late legs and returns the terminal view when a stop won the race (L-127(2))."""
+        """Detaches late legs and answers the terminal view when a stop won (L-127(2))."""
         terminal = self._terminal_view(session)
         if terminal is None:
             return None
@@ -559,7 +798,7 @@ class MediaSessionService:
         return terminal
 
     def _held_count(self) -> int:
-        """Counts the sessions holding capacity: live, still opening, or with an unreleased leg.
+        """Counts the sessions holding capacity: live, opening or with an unreleased leg.
 
         A leg whose release failed stays tracked, its session included after registry eviction,
         until a release succeeds (L-126(3), L-127(4)); counting it keeps failed releases from
@@ -603,7 +842,7 @@ class MediaSessionService:
         *,
         until: float,
     ) -> None:
-        """Releases one session shutdown has failed and waits for failed, until the cancel point."""
+        """Releases one failed session and waits for failed until the cancel point."""
         with contextlib.suppress(TimeoutError):
             async with asyncio.timeout_at(until):
                 await self._release_failed(failed, delivery)
@@ -771,7 +1010,7 @@ class MediaSessionService:
     def _forget_release(
         self, key: tuple[_Leg, MediaSessionId], release: asyncio.Task[None]
     ) -> None:
-        """Untracks a release that ended, only while its leg's entry is still that release."""
+        """Untracks a release that ended, only while its leg's entry is that release."""
         if self._leg_releases.get(key) is release:
             del self._leg_releases[key]
 
@@ -973,7 +1212,7 @@ class MediaSessionService:
         queue: asyncio.Queue[TranscriptSegment | None],
         stop_event: asyncio.Event,
     ) -> None:
-        """Reads the speech port's segments into the bounded queue until a stop asks it to stop."""
+        """Reads the speech port's segments into the bounded queue until a stop asks."""
         try:
             async for segment in self._speech.segments(session):
                 if stop_event.is_set():
@@ -987,7 +1226,7 @@ class MediaSessionService:
                     queue.put_nowait(None)
 
     async def _drain_relay(self, session_id: MediaSessionId) -> int:
-        """Stops new segments, drains the queue for at most RELAY_DRAIN_SECONDS, then cancels.
+        """Stops new segments, drains the queue up to RELAY_DRAIN_SECONDS, then cancels.
 
         A relay that has already started failing its session is never cancelled by the bound:
         the drain waits for that release to finish (L-136).
@@ -1026,7 +1265,7 @@ class MediaSessionService:
         return 0
 
     def _abort_relay(self, session_id: MediaSessionId) -> tuple[list[asyncio.Task[None]], int]:
-        """Stops new posts, counts drops and cancels both relay tasks without awaiting them.
+        """Stops new posts, counts drops and cancels both relay tasks without awaiting.
 
         A relay cancelled before its first step never runs its own cleanup, so its producer is
         cancelled here too. A task already being cancelled is not asked again, so a second request
@@ -1082,7 +1321,7 @@ class MediaSessionService:
             self._discard_relay_queue(queue)
 
     def _forget_relay_when_ended(self, session_id: MediaSessionId) -> None:
-        """Untracks one session's relay pair now if both of its tasks have ended, else once both do.
+        """Untracks a session's relay pair now if both tasks ended, else once both do.
 
         Each task still running gets a done callback holding the pair it belongs to; the one
         that ends last finds both ended and untracks the pair, while the session still tracks
@@ -1111,7 +1350,7 @@ class MediaSessionService:
         producer: asyncio.Task[None] | None,
         ended: asyncio.Task[None],
     ) -> None:
-        """Untracks a relay pair once both have ended, unless the session tracks another pair."""
+        """Untracks a relay pair once both ended, unless the session tracks another pair."""
         _retrieve(ended)
         if self._relay_tasks.get(session_id) is not relay:
             return
@@ -1150,7 +1389,7 @@ class MediaSessionService:
         state: str,
         at_ms: int,
     ) -> None:
-        """Emits one lifecycle event; an exhausted webhook is dropped, never failing the caller."""
+        """Emits one lifecycle event; an exhausted webhook is dropped, never raised."""
         try:
             await self._backend.session_lifecycle(
                 call_id=session.call_id,

@@ -182,9 +182,9 @@ audio = "no audio buffer, no frame and no sample rate ever enters the layer"
 [documentation]
 comment_structure_ref = "comment-structures/python/modules/_template/application/services/"
 use_comment_structure = true
-module_docstring = "the summary first: one summary line at most 79 characters ending in a period, then every required section of the referenced module.toml in its declared order (the schema is the authority for the list), then the eight stakeholder lines last, in the order of _cross_target/comment-structures/_stakeholder_metadata.toml (Created_on, Created_by, Updated_on, Updated_by, Reviewed_by, Review_date, Domain_expert, Related_tickets), with Related_tickets N/A or full tracker URLs, never a bare ledger id"
-class_docstring = "one summary line at most 79 characters ending in a period; then Purpose, Use Case Responsibilities, Ports And Collaborators, Workflow Description, Error Handling, Ordering And Consistency, Redaction Handoff, Concurrency And Threading, Cancellation And Shutdown, Testing Support, the optional Usage Example, Architecture Layer: Application and Bounded Context: <context> in that order (Google style), with every required section at its word or item minimum and every body line at most 100 columns"
-method_docstring = "one summary line at most 79 characters ending in a period; then Purpose, Args, Returns, Raises, Workflow Orchestration, Port And Domain Coordination, Side Effects, Error Handling, Idempotency And Retries, Concurrency, Performance Characteristics, Testing Support, the optional Example and Visibility in that order (Google style), with every required section at its word or item minimum and every body line at most 100 columns"
+module_docstring = "the summary first: one sentence naming the use-case group, at most 79 characters and ending in a period; then, after any body section, the eight stakeholder lines last, in the order of _cross_target/comment-structures/_stakeholder_metadata.toml (Created_on, Created_by, Updated_on, Updated_by, Reviewed_by, Review_date, Domain_expert, Related_tickets), with Related_tickets N/A or full tracker URLs, never a bare ledger id"
+class_docstring = "MediaSessionService follows class.toml: one summary line at most 79 characters ending in a period; then Purpose, Use Case Responsibilities, Ports And Collaborators (one line per constructor attribute), Workflow Description, Error Handling, Ordering And Consistency, Redaction Handoff, Concurrency And Threading, Cancellation And Shutdown, Testing Support, the optional Usage Example, Architecture Layer: Application and Bounded Context: <context> in that order (Google style), every required section at its word or item minimum, every body line at most 100 columns and the whole docstring within the schema's max_lines, counted from the summary to the closing quotes"
+method_docstring = "each public workflow method (start_session, stop_session, shutdown and relay_segment) follows method.toml: one summary line at most 79 characters in Google style's descriptive mood, ending in a period; then Purpose, Args, Returns, Raises, Workflow Orchestration, Port And Domain Coordination, Side Effects, Error Handling, Idempotency And Retries, Concurrency, Performance Characteristics, Testing Support, the optional Example and Visibility in that order, Args and Raises in Google's dash-less form, every required section at its word minimum, every body line at most 100 columns and the whole docstring within the schema's max_lines, counted from the summary to the closing quotes; a private helper or module-level function carries one summary line, then Args, Returns and Raises where they apply (Google style)"
 inline_comments = "why only; cite L-92 where a reader would otherwise reach for the transport and L-111 where a reader would otherwise log or store a transcript"
 
 # ============================================================
@@ -265,13 +265,13 @@ def _retrieve(task: asyncio.Task[None]) -> None:
 
 
 async def _wait_until(moment: float, tasks: Sequence[asyncio.Task[None]]) -> None:
-    """Waits for tasks to end on their own until the event-loop moment."""
+    """Waits for tasks to end on their own, but no later than the loop time moment."""
     if tasks:
         await asyncio.wait(tasks, timeout=max(0.0, moment - asyncio.get_running_loop().time()))
 
 
 async def _cancel_by(deadline: float, tasks: Sequence[asyncio.Task[None]]) -> None:
-    """Cancels what runs, aborts what unwinds at the deadline, then collects it.
+    """Cancels what runs, aborts what unwinds at the deadline, then collects it all.
 
     A task already being cancelled is not asked again before the deadline, so its own cleanup
     runs. From the deadline on, a task still unwinding is cancelled again on every event-loop pass,
@@ -300,66 +300,69 @@ async def _cancel_by(deadline: float, tasks: Sequence[asyncio.Task[None]]) -> No
 
 
 class MediaSessionService:
-    """Runs the media-session use cases of one call.
+    """Runs the media-session use cases: start, stop, relay and shutdown.
 
     Purpose:
-        The service is the application's session orchestrator: one instance per process runs the
-        start, stop, relay and shutdown use cases of every live media session. It holds the
-        registry, the three port collaborators, the clock and the session limit, and it owns every
-        leg it opens. It imports no framework and no provider, so the same code runs under pytest
-        without a server; a route calls it and a failure becomes the route's typed answer. It is
-        substituted whole in a test and named in the route's dependency.
+        One instance per process owns the use cases of every media session: start_session opens a
+        call's media and speech legs, stop_session drains and closes one session, relay_segment
+        forwards one transcript segment and shutdown fails and releases every session at process
+        exit. The routes call start and stop, each relay task calls relay_segment and the lifespan
+        calls shutdown. It does no media work, calls no provider or HTTP client, decides no business
+        rule and persists nothing; one service holds every use case because they share the registry
+        and the leg tracking.
 
     Use Case Responsibilities:
-        - start_session: open the media and speech legs for one call.
-        - stop_session: drain, close and release one session.
-        - relay_segment: forward one transcript segment without keeping it.
-        - shutdown: fail every non-terminal session and end every tracked task.
-        - Track the live sessions and their unreleased legs.
+        - Start: answer the call's existing session, or open media then speech and emit opened
+        - Stop: drain the relay, release speech then media, close the session and emit closed
+        - Relay: forward each transcript segment to the backend unread, in step order
+        - Fail: mark the session FAILED, emit failed once and release every attached leg
+        - Shut down: fail every non-terminal session and end every tracked task by one deadline
 
     Ports And Collaborators:
-        - `registry` (SessionRegistry): the in-memory store and its transition rules.
-        - `transport` (MediaTransportPort): the telephony media leg.
-        - `speech` (SpeechPort): the speech leg attached to that media leg.
-        - `backend` (BackendEventPort): the signed webhook sink.
-        - `clock` (ClockPort): the layer's only time source.
+        - `registry` (SessionRegistry): the session store and the one transition table
+        - `transport` (MediaTransportPort): attach and detach the telephony media leg
+        - `speech` (SpeechPort): start and stop the speech leg and stream its segments
+        - `backend` (BackendEventPort): post one transcript segment or lifecycle event
+        - `clock` (ClockPort): now_ms(), the only time source for a transition
+        - `session_limit` (int): the admission bound, from Settings.worker_session_limit
 
     Workflow Description:
-        A start registers the call, attaches media, starts speech, activates the record, emits
-        opened and starts the relay. A stop takes no new segments, drains the queue, closes the
-        record, emits closed and releases both legs. A failure marks the record failed, emits failed
-        and releases what attached; shutdown does the same for every non-terminal session by one
-        deadline.
+        A start registers the call, attaches media, starts speech, activates the session, emits
+        opened and starts the relay. A stop drains the relay, moves the session to STOPPING,
+        releases speech then media, closes it and emits closed. A failure marks the session FAILED,
+        emits failed and releases what attached; shutdown does that for every non-terminal session.
 
     Error Handling:
-        A port failure arrives as that port's typed error and the service adds no message of its
-        own. A start that loses a race with a stop answers the terminal view instead of an error
-        (L-127(2)); a release failure is logged and the leg stays tracked for one retry (L-126(3)).
+        A failed attach or speech start is raised as the port's own PortError once every attached
+        leg is released and the session is FAILED (L-126(3)). A failed release is logged instead and
+        keeps its leg tracked, holding an admission slot, and a failed lifecycle webhook is logged
+        and dropped (L-126(4)).
 
     Ordering And Consistency:
-        The registry is the only mutable state and every write is one synchronous step on the event
-        loop, so a lookup and its transition cannot interleave. Media is attached before speech and
-        released in the reverse order.
+        The registry is the only session state. A check and the transition it guards run with no
+        await between them, and the service re-reads the session after each await, so a concurrent
+        stop or shutdown is answered, never overwritten. Media attaches before speech and the legs
+        release in reverse order; nothing is persisted, so a restart loses every session.
 
     Redaction Handoff:
-        A transcript segment is handed to BackendEventPort unread and dropped: the service keeps no
-        transcript, logs none and calls no model with it (L-111). The backend's redaction subsystem
-        owns every later use.
+        A segment is handed to backend.transcript_segment unread and dropped; one still queued when
+        a relay is cut off is discarded unread and only counted (L-136). The service keeps no
+        transcript, logs none and calls no model (L-111).
 
     Concurrency And Threading:
-        One asyncio event loop runs every method; no thread and no second loop exists. The service
-        awaits its ports without holding a lock, and the registry's writes are ordinary dictionary
-        operations.
+        One asyncio event loop runs every method and no thread is used. Each live session has one
+        relay task and one producer task, and every leg release and lifecycle delivery is a tracked
+        task, so a stop racing shutdown awaits the same release; no lock is held across an await.
 
     Cancellation And Shutdown:
-        A cancelled start releases what attached, marks the session failed and re-raises after the
-        cleanup. Shutdown fails every non-terminal session, cancels every relay and release, and
-        joins every outcome by one absolute deadline (L-127(4)).
+        A cancelled start or stop releases what attached, marks the session FAILED and re-raises.
+        Shutdown marks every non-terminal session FAILED before its first await, then releases legs,
+        cancels relays and deliveries and collects every outcome by one deadline (L-127(4)).
 
     Testing Support:
-        A test builds the service over FakeMediaTransport, FakeSpeech, a RecordingTranscriptSink and
-        a FrozenClock. The fakes record call order and can gate a leg, so a race, a detach failure
-        and an exhausted webhook each have one deterministic test.
+        The tests build it over the conftest fakes FakeMediaTransport, FakeSpeech,
+        RecordingTranscriptSink and FrozenClock, with no provider and no socket; the fakes record
+        every call and gate or fail a leg, so each race and failure path has a deterministic test.
 
     Architecture Layer: Application
 
@@ -423,69 +426,70 @@ class MediaSessionService:
         """Starts the media and speech legs of one call and emits opened once.
 
         Purpose:
-            The method runs the start use case for one backend call. A retried start for the same
-            call_id answers the existing starting, live, stopping or terminal session instead of
-            opening a second leg (L-124, L-127(1)); a start that loses a race with a stop answers
-            that terminal view, never an error (L-127(2)). It attaches media, starts speech,
-            activates the record and emits opened once.
+            The method runs the start use case for one backend call. It answers any session the call
+            already holds instead of opening a second leg (L-124, L-127(1)); otherwise it registers
+            the call, opens its legs, emits opened and starts the transcript relay. A start that
+            loses a race with a stop answers that view, never an error (L-127(2)).
 
         Args:
-            call_id (CallSessionId): the backend's call session id.
+            call_id (CallSessionId): the backend's call session id, validated by the route schema.
             correlation_id (CorrelationId): the id the backend sent in HEADER_CORRELATION_ID.
-            language (str): the BCP-47 transcription language the speech calls use.
-            stream_url (str): the telephony media endpoint to attach to.
+            language (str): the BCP-47 tag the speech leg uses, validated by the route schema.
+            stream_url (str): the telephony media endpoint the media leg attaches to.
 
         Returns:
-            The new live session, the terminal view a stop produced during the opened wait, or the
-            call's existing or terminal session, carrying the worker-minted MediaSessionId.
+            MediaSession: the LIVE session, the call's existing session in any state, or the view a
+            stop produced while it ran; it carries the worker-minted id.
 
         Raises:
-            SessionLimitReachedError: the live sessions and the sessions still holding an unreleased
-                leg already fill the session limit.
-            PortError: a port failed while a leg was being opened; the session is failed first.
+            SessionLimitReachedError: live, opening and unreleased-leg sessions fill session_limit.
+            PortError: the media attach or the speech start failed; every attached leg is released
+                and the session is FAILED before the error propagates.
 
         Workflow Orchestration:
-            It checks the call-id link, the admission count and the clock, registers the call,
-            attaches media through the transport port, starts speech, activates the record, emits
-            opened and waits for that delivery only up to LIFECYCLE_ANSWER_WAIT_SECONDS. It then
-            re-reads the session and starts the relay only when the session is still live.
+            (1) Answer the call's existing session, if any. (2) Refuse when _held_count reaches
+            session_limit. (3) Register the STARTING session. (4) Attach media, start speech and
+            activate the session, answering a stop that won meanwhile. (5) Emit opened as a tracked
+            task and wait for it at most LIFECYCLE_ANSWER_WAIT_SECONDS, [confirm] (L-134).
+            (6) Re-read the session: answer a stop's view, or start the relay and answer the LIVE
+            view.
 
         Port And Domain Coordination:
-            It awaits transport.attach, speech.start, the clock and backend.session_lifecycle in
-            that order; it writes the registry entry itself and decides no business rule. It builds
-            the returned model itself and decides no business rule.
+            It awaits transport.attach, then speech.start, then backend.session_lifecycle for
+            opened; one clock.now_ms reading stamps registration, activation and the event. It
+            decides nothing about what the call means, because that is the backend's decision.
 
         Side Effects:
-            It opens a telephony media leg and a speech leg, writes one registry entry and sends one
-            opened webhook. A failure after attachment releases both legs, marks the session failed
-            and emits failed; no audio or transcript is stored or logged.
+            Both legs are open, a LIVE session is registered, opened was sent, media_session_opened
+            was logged and the relay runs. A failure releases the attached legs and leaves one
+            FAILED session and one failed event.
 
         Error Handling:
-            A transport or speech failure releases every attached leg, marks the session failed and
-            raises the port's typed error with its cause. A release failure is logged and the leg
-            stays tracked for one retry (L-126(3)); a start racing a stop returns the terminal view.
+            A media or speech failure releases every attached leg, marks the session FAILED, sends
+            failed and re-raises the port's error (L-126(3)); a failed release is logged and its leg
+            stays tracked. A failed opened delivery is logged and dropped (L-126(4)). A cancellation
+            runs the same cleanup and is re-raised.
 
         Idempotency And Retries:
-            A retried start for the same call_id returns the existing starting, live, stopping or
-            terminal session and opens no second leg (L-124, L-127(1)). A retried start after a
-            terminal session returns that terminal view and does not start again.
+            A retried start for the same call_id answers that call's session in any state and opens
+            no second leg (L-124, L-127(1)). The service retries no attach and no speech start; each
+            is one HttpClient request, retried only within MAX_ATTEMPTS.
 
         Concurrency:
-            It is a coroutine on the process's one event loop. The per-call reservation in the
-            registry is written and released without awaiting, so two concurrent starts for one call
-            are mutually exclusive; two starts for different calls run in parallel.
+            A coroutine on the one event loop: find_by_call and open run with no await between them,
+            so two starts for one call never both register.
 
         Performance Characteristics:
-            One transport attach and one speech start per call, each bounded by the HTTP timeout and
-            retry constants in infrastructure/config/constants.py, plus one registry write.
+            One attach and one speech start, each bounded by HTTP_TIMEOUT_SECONDS and MAX_ATTEMPTS,
+            and at most LIFECYCLE_ANSWER_WAIT_SECONDS waiting for opened.
 
         Testing Support:
-            A test builds the service over FakeMediaTransport, FakeSpeech, a RecordingTranscriptSink
-            and a FrozenClock. A scripted speech failure proves the media leg was detached and the
-            slot freed; a second start while the first attaches proves only one leg is opened.
+            Over the conftest fakes, tests prove a retried start returns the same session, a speech
+            failure after attach releases the media leg and frees the slot, and a stop that wins the
+            opened wait is answered with its view and no relay started.
 
         Visibility:
-            Public: the start route calls it as the service's public start use case.
+            Public: the start route calls it; its private helpers are tested through it.
         """
         existing = self._registry.find_by_call(call_id=call_id)
         if existing is not None:
@@ -546,63 +550,69 @@ class MediaSessionService:
         """Stops one media session by its worker-minted id; a repeated stop is idempotent.
 
         Purpose:
-            The method runs the stop use case for one worker-minted session id. A stop of a stopping
-            session answers its stopping view; a stop of a starting session fails it and releases
-            whatever attached; a repeated stop of the same id returns the remembered terminal view
-            without a second detach (L-126(2), L-126(3), L-127(1)).
+            The method runs the stop use case for one worker-minted id. A live session stops taking
+            segments, drains its queue, releases its legs and closes; a starting session is failed
+            and released instead (L-126(2)); a stopping or terminal session answers its current
+            view, so a repeated stop changes nothing (L-127(1)).
 
         Args:
-            session_id (MediaSessionId): the worker-minted media session id returned by the start
-                call.
+            session_id (MediaSessionId): the worker-minted id that start_session returned.
 
         Returns:
-            The closed session, the remembered terminal view (closed or failed), or the stopping
-            view when the bounded drain and delivery wait ran out.
+            MediaSession: the CLOSED view; a FAILED view when the session was starting, a release
+            failed or shutdown failed it first; the remembered terminal view of a repeated stop; or
+            the STOPPING view while another stop runs.
 
         Raises:
-            SessionNotFoundError: no session has this worker-minted id, including an evicted one.
+            SessionNotFoundError: no session has this id, an evicted one included; the backend
+                treats that 404 as done, because a restart holds no session (L-126).
 
         Workflow Orchestration:
-            It reads the session, begins STOPPING, drains the relay for at most RELAY_DRAIN_SECONDS,
-            cancels the relay and closes the record, releases speech then media, emits closed and
-            waits for that delivery only up to LIFECYCLE_ANSWER_WAIT_SECONDS before answering the
-            terminal view while the tracked delivery continues.
+            (1) Read the session and answer a terminal or STOPPING view as it is. (2) Fail a
+            STARTING session through _fail_session. (3) Drain the relay: take no new segment, then
+            deliver the queue for at most RELAY_DRAIN_SECONDS (L-136). (4) Re-read and answer any
+            view another stop or shutdown produced. (5) Move to STOPPING, release speech then media,
+            close, emit closed and wait for it at most LIFECYCLE_ANSWER_WAIT_SECONDS,
+            [confirm] (L-134).
 
         Port And Domain Coordination:
-            It awaits the registry and both legs' release in reverse order, then the backend's
-            closed or failed event; it re-reads the session after a raced stop and decides no
-            business rule.
+            It awaits the relay drain, then speech.stop and transport.detach through the shared leg
+            releases, then backend.session_lifecycle for closed or failed; clock.now_ms stamps
+            STOPPING and CLOSED. It decides no business rule.
 
         Side Effects:
-            It stops taking new segments, drops the counted queued segments, releases both legs,
-            writes the terminal record and emits closed or failed. No transcript is stored or
-            logged.
+            The relay is drained or cut off, both legs are released, the session is CLOSED, closed
+            was sent and one media_session_closed line carries dropped_segments. A failed release
+            leaves the session FAILED and its leg tracked, holding an admission slot (L-126(3)).
 
         Error Handling:
-            A release failure still leaves the session FAILED, and the unreleased leg keeps its
-            admission slot until a release succeeds (L-126(3)). A stop racing another stop re-reads
-            the session and answers the STOPPING or terminal view instead of raising.
+            A release failure ends the session FAILED, logs media_session_release_failed and sends
+            failed instead of closed (L-126(3)); a failed closed delivery is logged and dropped
+            (L-126(4)). A cancellation during the drain or a release fails the session, then is
+            re-raised.
 
         Idempotency And Retries:
-            A repeated stop of a known id returns the remembered terminal view and starts no second
-            detach; an unknown or evicted id answers SessionNotFoundError.
+            A repeated stop of a known id answers the remembered terminal view with no second detach
+            or event (L-127(1)); a stop during another stop answers STOPPING, and the backend
+            repeats it with the L-135 backoff until it sees a terminal view.
 
         Concurrency:
-            It is a coroutine on the one event loop. The registry write and the relay queue read are
-            synchronous steps; the method holds no lock across a leg release.
+            A coroutine on the one event loop. It re-reads the session after the drain, so two stops
+            that both saw LIVE both answer a view, and a stop racing shutdown awaits shutdown's own
+            release of each leg instead of starting a second one.
 
         Performance Characteristics:
-            The drain is bounded by RELAY_DRAIN_SECONDS and the answer wait by
-            LIFECYCLE_ANSWER_WAIT_SECONDS; the release calls inherit the HTTP timeout and retry
-            constants.
+            At most RELAY_DRAIN_SECONDS of draining, one speech stop and one detach bounded by the
+            HTTP constants, and at most LIFECYCLE_ANSWER_WAIT_SECONDS waiting for closed.
 
         Testing Support:
-            A test stops a live, a starting and a stopping session over the fakes, asserts the
-            release order, and proves that two concurrent stops both return a view without a second
-            detach.
+            Over the conftest fakes, tests prove a stop delivers the queued segments before the legs
+            close, a failed detach ends the session FAILED with its slot still held, and two stops
+            that both saw LIVE both answer a view.
 
         Visibility:
-            Public: the stop route calls it and a retried stop answers the remembered view.
+            Public: the stop route calls it, and the relay calls it when the provider closes the
+            stream.
         """
         held = self._registry.get(session_id=session_id)
         if held.state in TERMINAL_STATES:
@@ -633,61 +643,7 @@ class MediaSessionService:
         session: MediaSession,
         dropped_segments: int,
     ) -> MediaSession:
-        """Moves a drained session through STOPPING to CLOSED, failing on cancellation.
-
-        Purpose:
-            Moves a drained session through STOPPING to CLOSED, failing on cancellation. It is one
-            bounded step of the service workflow. It returns the current session view. The method is
-            documented for this service.
-
-        Args:
-            session (MediaSession): the session this step uses.
-            dropped_segments (int): the dropped segments this step uses.
-
-        Returns:
-            MediaSession, built from the session record the method read or wrote. The value comes
-            from the stored session record.
-
-        Raises:
-            None: the method raises no typed error of its own.
-
-        Workflow Orchestration:
-            The method runs these steps in order: (1) self._registry.begin_stop; (2)
-            self._clock.now_ms; (3) self._release_legs; (4) self._fail_session; (5)
-            self._registry.find; (6) self._evicted_terminal. It awaits each step in order and
-            returns when the last one answers. No step is skipped. Every step is awaited.
-
-        Port And Domain Coordination:
-            It awaits the clock, registry collaborators in the workflow's order, builds the returned
-            model itself and decides no business rule. It decides no business rule.
-
-        Side Effects:
-            It updates the service's tracked tables and, through a port, the live leg or the
-            backend; it stores no audio, transcript or phone number ever.
-
-        Error Handling:
-            A port failure propagates as its typed error with the cause attached; the method never
-            swallows it and always logs a cleanup failure before it continues.
-
-        Idempotency And Retries:
-            A repeated read returns the same tracked value; a write is not repeated because the
-            record is already in the target state.
-
-        Concurrency:
-            It is a coroutine on the one event loop; every await releases the loop and no lock is
-            held across one.
-
-        Performance Characteristics:
-            The cost is the port calls, each bounded by the HTTP timeout and retry constants, plus
-            one dictionary write per record.
-
-        Testing Support:
-            A test builds the service over the fake transport, speech and sink plus a frozen clock,
-            then asserts the tracked state, the port order and each typed failure.
-
-        Visibility:
-            Private: the service workflow calls it, and a test reaches it there.
-        """
+        """Moves a drained session through STOPPING to CLOSED, failing on cancellation."""
         stopping = self._registry.begin_stop(
             session_id=session.media_session_id,
             at_ms=self._clock.now_ms(),
@@ -732,62 +688,70 @@ class MediaSessionService:
         """Fails every non-terminal session, then ends all it tracks by one deadline.
 
         Purpose:
-            The method ends the process: it fails every non-terminal session at once, then ends
-            every relay, release and lifecycle delivery it tracks by one absolute deadline
-            (L-127(4)). It is the lifespan's one cleanup entry point and returns after every task
-            has ended or its outcome was read.
+            The method runs the process-exit use case before the lifespan closes the HTTP owner.
+            Every non-terminal session is marked FAILED, its failed delivery started, before the
+            first await, so a grace that runs out never leaves a session live (L-127(4)); every
+            relay, leg release and lifecycle delivery then ends by one deadline.
 
         Args:
-            deadline (float | None): the absolute event-loop time by which all of it ends; None
-                counts SHUTDOWN_GRACE_SECONDS from now.
+            deadline (float | None): the event-loop time by which everything ends; the lifespan
+                passes the one it gives the HTTP owner's close, and None means
+                SHUTDOWN_GRACE_SECONDS from now.
 
         Returns:
-            None. The method returns no value; its effect is that no tracked session or task is left
-            running or unread.
+            None: the method returns once every tracked task has ended or was aborted at the
+            deadline; a task that swallows every abort stays tracked, so a later shutdown joins it.
 
         Raises:
-            None: the method raises no typed error of its own.
+            None: every relay, release and delivery outcome is collected, and a failed release or
+                delivery is logged; nothing is raised.
 
         Workflow Orchestration:
-            It cancels every relay and producer, starts or joins one release task per tracked leg,
-            marks every non-terminal session FAILED and starts its failed delivery, waits until the
-            cancel point, then cancels every remaining release, relay and lifecycle task and reads
-            every outcome by the deadline.
+            (1) Set cancel_at, which keeps the last SHUTDOWN_CANCEL_SHARE of the grace before the
+            deadline. (2) Abort every relay and its producer. (3) Start or join every tracked leg's
+            release, each with one retry before cancel_at. (4) Mark every non-terminal session
+            FAILED, start its failed delivery and release its legs until cancel_at. (5) Wait for the
+            releases until cancel_at, then cancel what still runs and abort it from the deadline on.
+            (6) Untrack every relay pair that has ended.
 
         Port And Domain Coordination:
-            It awaits the registry, both leg releases and the backend's failed deliveries; it starts
-            no new work after the cancel point and decides no business rule.
+            It reaches the ports only through the shared leg releases (speech.stop, then
+            transport.detach) and the tracked failed deliveries (backend.session_lifecycle);
+            clock.now_ms stamps each FAILED transition and the event loop's clock sets the deadline.
 
         Side Effects:
-            Every non-terminal session becomes FAILED and every leg is released at most twice, once
-            and one retry. Relays are cancelled, queued segments are dropped unread, and no
-            transcript, audio or phone number is stored or logged.
+            Every session ends FAILED with one failed event started, every relay is cancelled with
+            its queue discarded unread, and every leg is released or stays tracked after its one
+            retry. A failed release is logged as media_session_release_failed.
 
         Error Handling:
-            A release or delivery failure is logged and its outcome read; a task that outlasts every
-            abort stays tracked until it ends, so a later shutdown joins it instead of starting
-            another. Cleanup never swallows the original error of a start or stop.
+            Errors are collected, never raised: a failed release is logged and its leg stays
+            tracked, a failed delivery is logged and dropped (L-126(4)), and every outcome is read
+            so none goes unretrieved. A task that swallows every cancellation is left to end on its
+            own.
 
         Idempotency And Retries:
-            Overlapping shutdowns join the release task already running for a leg instead of
-            starting a second one, so a leg is never detached a third time.
+            A second shutdown fails nothing twice and joins any leg release the first left running,
+            so overlapping shutdowns never detach a leg a third time (L-127(4)). Each leg gets one
+            retry, started only before cancel_at.
 
         Concurrency:
-            One asyncio event loop runs the method; it uses gather and bounded waits, holds no
-            thread lock, and never blocks the loop while a cleanup runs.
+            A coroutine on the one event loop that may run while starts and stops are in flight: a
+            stop racing it awaits shutdown's own release task for a leg, so no leg is released twice
+            at once.
 
         Performance Characteristics:
-            The whole cleanup is bounded by SHUTDOWN_GRACE_SECONDS, of which SHUTDOWN_CANCEL_SHARE
-            is reserved for cancellation; each port call inherits the HTTP timeout and retry
-            constants.
+            Bounded by the deadline, SHUTDOWN_GRACE_SECONDS from the call by default; the last
+            SHUTDOWN_CANCEL_SHARE of that grace is the reserve for cancellation and cleanup.
 
         Testing Support:
-            A test gates a detach, a speech stop and a lifecycle delivery over the fakes, then
-            asserts the deadline, the one retry per leg, the FAILED record and that every task
-            outcome was read.
+            Over gated fakes, tests prove every non-terminal session is failed, three hung legs end
+            under one deadline, a release that swallows every cancellation does not hold shutdown,
+            and overlapping shutdowns never detach a leg a third time.
 
         Visibility:
-            Public: the app lifespan calls it once on a normal or a failing exit.
+            Public: the lifespan in main.py calls it, then closes the HTTP owner by the same
+            deadline.
         """
         if deadline is None:
             deadline = asyncio.get_running_loop().time() + SHUTDOWN_GRACE_SECONDS
@@ -822,59 +786,65 @@ class MediaSessionService:
         """Forwards one transcript segment to the backend unread.
 
         Purpose:
-            The method forwards one transcript segment to the backend unread. The segment is handed
-            to the backend event port and dropped here: the worker keeps no transcript, logs none
-            and calls no model with it (L-111).
+            The method relays one transcript segment of a session to the backend: it reads the
+            session's ids from the registry and hands the segment to backend.transcript_segment. The
+            relay task calls it once per queued segment, in order, and the segment is never read,
+            stored or logged here (L-111).
 
         Args:
-            session_id (MediaSessionId): the live session the segment belongs to.
-            segment (TranscriptSegment): the transcribed text and its ordering metadata.
+            session_id (MediaSessionId): the session the segment belongs to.
+            segment (TranscriptSegment): the speech leg's text with its step index and final flag.
 
         Returns:
-            None. The segment is delivered to the backend event port and no copy is kept.
+            None: the method returns once the backend port accepted the segment, and it keeps
+            nothing of the segment afterwards.
 
         Raises:
-            SessionNotFoundError: no live session has this id.
-            PortError: the sink refused the segment.
+            SessionNotFoundError: no session has this id, an evicted one included.
+            PortError: the backend webhook failed after the HTTP owner's retries; the relay task
+                then fails the session.
 
         Workflow Orchestration:
-            It reads the live session, then awaits backend.transcript_segment with the call id, the
-            session id, the correlation id and the segment. It writes no registry state and returns
-            as soon as the sink answers. It awaits each step in order and returns when the last one
-            answers.
+            (1) Read the session with registry.get, which raises for an unknown or evicted id.
+            (2) Await backend.transcript_segment with the session's call_id, media session id and
+            correlation id and the segment itself. (3) Return, leaving the segment to be dropped.
+            There is no early return, no second port call and no state change.
 
         Port And Domain Coordination:
-            It awaits only the backend event port; the registry read is one synchronous lookup and
-            the service decides no business rule about the text. It builds the returned model itself
-            and decides no business rule.
+            One call, backend.transcript_segment, on the BackendEventPort the signed webhook client
+            implements. The method builds no model and decides nothing about the text, because what
+            a segment means is the backend's decision.
 
         Side Effects:
-            It sends one signed transcript webhook. The worker keeps no copy and writes no
-            transcript-shaped log line; the segment is dropped after the port call.
+            One signed transcript webhook leaves the worker carrying the segment. No log line, no
+            registry write and no copy of the text is made, and the segment is dropped as soon as
+            the call returns.
 
         Error Handling:
-            A missing live session raises SessionNotFoundError; a sink failure raises that port's
-            typed PortError with its cause. The method never retries the segment itself. A
-            cancellation runs the same cleanup and is re-raised.
+            SessionNotFoundError and the port's PortError propagate unchanged; the method catches
+            nothing. The relay task that called it logs only the error code and fails the session
+            through the one failure path (L-130(2)).
 
         Idempotency And Retries:
-            The method forwards one segment once. A repeated call would forward it again because the
-            sink is the only owner of delivery; the relay calls it once per queued segment.
+            Not idempotent: each call posts the segment once more. The HTTP owner retries a failed
+            post within MAX_ATTEMPTS under one delivery id, so the backend can drop a repeat.
 
         Concurrency:
-            It is a coroutine on the one event loop and holds no lock; the registry lookup and the
-            port await cannot interleave with a transition on the same record.
+            A coroutine on the one event loop. A session's relay task calls it for one segment at a
+            time, so that session's segments are posted in order; sessions post in parallel.
 
         Performance Characteristics:
-            One backend post per segment, bounded by HTTP_TIMEOUT_SECONDS and the HTTP owner's retry
-            constants; no copy of the text is allocated beyond the call.
+            One webhook post per segment, bounded by HTTP_TIMEOUT_SECONDS and MAX_ATTEMPTS; nothing
+            of the segment is kept.
 
         Testing Support:
-            A test drives the relay with a RecordingTranscriptSink and asserts the call id, session
-            id and segment order; a refused sink proves PortError and that no copy was kept.
+            Tests prove each speech segment reaches RecordingTranscriptSink with its step index, in
+            order, and that a failed transcript webhook fails the session and releases both legs
+            through the relay task's failure path.
 
         Visibility:
-            Public: the relay calls it for each segment the speech port yields.
+            Public: each session's relay task calls it, so the one relay use case has one entry
+            point.
         """
         live = self._registry.get(session_id=session_id)
         await self._backend.transcript_segment(
@@ -893,59 +863,9 @@ class MediaSessionService:
     ) -> MediaSession:
         """Attaches media then speech, releasing late legs on stop race or failure.
 
-        Purpose:
-            The session holds an admission slot from before its attach until this start has released
-            or failed what it attached, so a stop that makes it terminal mid-attach frees no slot
-            that a late attach would then overfill.
-
-        Args:
-            session (MediaSession): the session this step uses.
-            stream_url (str): the stream url this step uses.
-            now_ms (int): the now ms this step uses.
-
-        Returns:
-            MediaSession, built from the session record the method read or wrote. The value comes
-            from the stored session record.
-
-        Raises:
-            None: the method raises no typed error of its own.
-
-        Workflow Orchestration:
-            The method runs these steps in order: (1) self._opening.add; (2) self._transport.attach;
-            (3) self._release_if_terminal; (4) self._speech.start; (5) self._registry.activate; (6)
-            self._fail_session. It awaits each step in order and returns when the last one answers.
-            No step is skipped. Every step is awaited.
-
-        Port And Domain Coordination:
-            It awaits the registry, speech, transport collaborators in the workflow's order, builds
-            the returned model itself and decides no business rule. It decides no business rule.
-
-        Side Effects:
-            It updates the service's tracked tables and, through a port, the live leg or the
-            backend; it stores no audio, transcript or phone number ever.
-
-        Error Handling:
-            A port failure propagates as its typed error with the cause attached; the method never
-            swallows it and always logs a cleanup failure before it continues.
-
-        Idempotency And Retries:
-            A repeated read returns the same tracked value; a write is not repeated because the
-            record is already in the target state.
-
-        Concurrency:
-            It is a coroutine on the one event loop; every await releases the loop and no lock is
-            held across one.
-
-        Performance Characteristics:
-            The cost is the port calls, each bounded by the HTTP timeout and retry constants, plus
-            one dictionary write per record.
-
-        Testing Support:
-            A test builds the service over the fake transport, speech and sink plus a frozen clock,
-            then asserts the tracked state, the port order and each typed failure.
-
-        Visibility:
-            Private: the service workflow calls it, and a test reaches it there.
+        The session holds an admission slot from before its attach until this start has released
+        or failed what it attached, so a stop that makes it terminal mid-attach frees no slot that
+        a late attach would then overfill.
         """
         media_session_id = session.media_session_id
         self._opening.add(media_session_id)
@@ -981,59 +901,7 @@ class MediaSessionService:
             self._opening.discard(media_session_id)
 
     async def _release_if_terminal(self, session: MediaSession) -> MediaSession | None:
-        """Detaches late legs and returns the terminal view when a stop won.
-
-        Purpose:
-            Detaches late legs and returns the terminal view when a stop won. It is one bounded step
-            of the service workflow. It returns the current session view. The method is documented
-            for this service.
-
-        Args:
-            session (MediaSession): the session this step uses.
-
-        Returns:
-            MediaSession | None, built from the session record the method read or wrote. The value
-            comes from the stored session record.
-
-        Raises:
-            None: the method raises no typed error of its own.
-
-        Workflow Orchestration:
-            The method runs these steps in order: (1) self._terminal_view; (2) self._release_legs.
-            It awaits each step in order and returns when the last one answers. No step is skipped.
-            Every step is awaited. The method is one bounded step of the service workflow.
-
-        Port And Domain Coordination:
-            It reads the service's tracked tables and the registry, builds the returned model itself
-            and decides no business rule. It decides no business rule. It reads only.
-
-        Side Effects:
-            It updates the service's tracked tables and, through a port, the live leg or the
-            backend; it stores no audio, transcript or phone number ever.
-
-        Error Handling:
-            A port failure propagates as its typed error with the cause attached; the method never
-            swallows it and always logs a cleanup failure before it continues.
-
-        Idempotency And Retries:
-            A repeated read returns the same tracked value; a write is not repeated because the
-            record is already in the target state.
-
-        Concurrency:
-            It is a coroutine on the one event loop; every await releases the loop and no lock is
-            held across one.
-
-        Performance Characteristics:
-            The cost is the port calls, each bounded by the HTTP timeout and retry constants, plus
-            one dictionary write per record.
-
-        Testing Support:
-            A test builds the service over the fake transport, speech and sink plus a frozen clock,
-            then asserts the tracked state, the port order and each typed failure.
-
-        Visibility:
-            Private: the service workflow calls it, and a test reaches it there.
-        """
+        """Detaches late legs and answers the terminal view when a stop won (L-127(2))."""
         terminal = self._terminal_view(session)
         if terminal is None:
             return None
@@ -1043,58 +911,16 @@ class MediaSessionService:
         return terminal
 
     def _held_count(self) -> int:
-        """Counts the sessions holding capacity: live, opening or unreleased.
+        """Counts the sessions holding capacity: live, opening or with an unreleased leg.
 
-        Purpose:
-            A leg whose release failed stays tracked, its session included after registry eviction,
-            until a release succeeds (L-126(3), L-127(4)); counting it keeps failed releases from
-            piling up past the session limit while new sessions start.
-
-        Args:
-            None: the method takes no argument besides self.
+        A leg whose release failed stays tracked, its session included after registry eviction,
+        until a release succeeds (L-126(3), L-127(4)); counting it keeps failed releases from
+        piling up past the session limit while new sessions start. A session whose start is still
+        attaching counts too, even once a stop made it terminal, because that attach may yet open
+        a leg whose release then fails.
 
         Returns:
-            The number of distinct sessions the admission check counts against the limit. The value
-            comes from the stored session record.
-
-        Raises:
-            None: the method raises no typed error of its own.
-
-        Workflow Orchestration:
-            The method runs these steps in order: (1) self._registry.non_terminal. It awaits each
-            step in order and returns when the last one answers. No step is skipped. Every step is
-            awaited. The method is one bounded step of the service workflow.
-
-        Port And Domain Coordination:
-            It awaits the registry collaborators in the workflow's order, builds the returned model
-            itself and decides no business rule. It decides no business rule. It reads only.
-
-        Side Effects:
-            It updates the service's tracked tables and, through a port, the live leg or the
-            backend; it stores no audio, transcript or phone number ever.
-
-        Error Handling:
-            A port failure propagates as its typed error with the cause attached; the method never
-            swallows it and always logs a cleanup failure before it continues.
-
-        Idempotency And Retries:
-            A repeated read returns the same tracked value; a write is not repeated because the
-            record is already in the target state.
-
-        Concurrency:
-            It is a coroutine on the one event loop; every await releases the loop and no lock is
-            held across one.
-
-        Performance Characteristics:
-            The cost is the port calls, each bounded by the HTTP timeout and retry constants, plus
-            one dictionary write per record.
-
-        Testing Support:
-            A test builds the service over the fake transport, speech and sink plus a frozen clock,
-            then asserts the tracked state, the port order and each typed failure.
-
-        Visibility:
-            Private: the service workflow calls it, and a test reaches it there.
+            The number of distinct sessions the admission check counts against the limit.
         """
         held = {session.media_session_id for session in self._registry.non_terminal()}
         held.update(self._opening)
@@ -1105,57 +931,11 @@ class MediaSessionService:
     def _terminal_view(self, session: MediaSession) -> MediaSession | None:
         """Returns the session when a concurrent stop has made it terminal or evicted it.
 
-        Purpose:
-            Returns the session when a concurrent stop has made it terminal or evicted it. It is one
-            bounded step of the service workflow. It returns the current session view. The method is
-            documented for this service.
-
         Args:
-            session (MediaSession): The session a start is still opening.
+            session: The session a start is still opening.
 
         Returns:
-            The terminal session, or None while it is still starting. The value comes from the
-            stored session record.
-
-        Raises:
-            None: the method raises no typed error of its own.
-
-        Workflow Orchestration:
-            The method runs these steps in order: (1) self._registry.find; (2)
-            self._evicted_terminal. It awaits each step in order and returns when the last one
-            answers. No step is skipped. Every step is awaited. The method is one bounded step of
-            the service workflow.
-
-        Port And Domain Coordination:
-            It awaits the registry collaborators in the workflow's order, builds the returned model
-            itself and decides no business rule. It decides no business rule. It reads only.
-
-        Side Effects:
-            It updates the service's tracked tables and, through a port, the live leg or the
-            backend; it stores no audio, transcript or phone number ever.
-
-        Error Handling:
-            A port failure propagates as its typed error with the cause attached; the method never
-            swallows it and always logs a cleanup failure before it continues.
-
-        Idempotency And Retries:
-            A repeated read returns the same tracked value; a write is not repeated because the
-            record is already in the target state.
-
-        Concurrency:
-            It is a coroutine on the one event loop; every await releases the loop and no lock is
-            held across one.
-
-        Performance Characteristics:
-            The cost is the port calls, each bounded by the HTTP timeout and retry constants, plus
-            one dictionary write per record.
-
-        Testing Support:
-            A test builds the service over the fake transport, speech and sink plus a frozen clock,
-            then asserts the tracked state, the port order and each typed failure.
-
-        Visibility:
-            Private: the service workflow calls it, and a test reaches it there.
+            The terminal session, or None while it is still starting.
         """
         held = self._registry.find(session_id=session.media_session_id)
         if held is None:
@@ -1163,59 +943,7 @@ class MediaSessionService:
         return held if held.state in TERMINAL_STATES else None
 
     def _evicted_terminal(self, session: MediaSession) -> MediaSession:
-        """Synthesizes a terminal snapshot when a remembered terminal session was evicted.
-
-        Purpose:
-            Synthesizes a terminal snapshot when a remembered terminal session was evicted. It is
-            one bounded step of the service workflow. It returns the current session view. The
-            method is documented for this service.
-
-        Args:
-            session (MediaSession): the session this step uses.
-
-        Returns:
-            MediaSession, built from the session record the method read or wrote. The value comes
-            from the stored session record.
-
-        Raises:
-            None: the method raises no typed error of its own.
-
-        Workflow Orchestration:
-            The method runs these steps in order: (1) self._clock.now_ms. It awaits each step in
-            order and returns when the last one answers. No step is skipped. Every step is awaited.
-            The method is one bounded step of the service workflow.
-
-        Port And Domain Coordination:
-            It awaits the clock collaborators in the workflow's order, builds the returned model
-            itself and decides no business rule. It decides no business rule. It reads only.
-
-        Side Effects:
-            It updates the service's tracked tables and, through a port, the live leg or the
-            backend; it stores no audio, transcript or phone number ever.
-
-        Error Handling:
-            A port failure propagates as its typed error with the cause attached; the method never
-            swallows it and always logs a cleanup failure before it continues.
-
-        Idempotency And Retries:
-            A repeated read returns the same tracked value; a write is not repeated because the
-            record is already in the target state.
-
-        Concurrency:
-            It is a coroutine on the one event loop; every await releases the loop and no lock is
-            held across one.
-
-        Performance Characteristics:
-            The cost is the port calls, each bounded by the HTTP timeout and retry constants, plus
-            one dictionary write per record.
-
-        Testing Support:
-            A test builds the service over the fake transport, speech and sink plus a frozen clock,
-            then asserts the tracked state, the port order and each typed failure.
-
-        Visibility:
-            Private: the service workflow calls it, and a test reaches it there.
-        """
+        """Synthesizes a terminal snapshot when a remembered terminal session was evicted."""
         if session.state in TERMINAL_STATES:
             return session
         return session.next(MediaSessionState.FAILED, at_ms=self._clock.now_ms())
@@ -1227,61 +955,7 @@ class MediaSessionService:
         *,
         until: float,
     ) -> None:
-        """Releases one failed session and waits for failed until the cancel point.
-
-        Purpose:
-            Releases one failed session and waits for failed until the cancel point. It is one
-            bounded step of the service workflow. It returns the current session view. The method is
-            documented for this service.
-
-        Args:
-            failed (MediaSession): the failed this step uses.
-            delivery (asyncio.Task[None] | None): the delivery this step uses.
-            until (float): the until this step uses.
-
-        Returns:
-            None. The method returns no value; its effect is the tracked state it changes. The value
-            comes from the stored session record.
-
-        Raises:
-            None: the method raises no typed error of its own.
-
-        Workflow Orchestration:
-            The method runs these steps in order: (1) self._release_failed. It awaits each step in
-            order and returns when the last one answers. No step is skipped. Every step is awaited.
-            The method is one bounded step of the service workflow.
-
-        Port And Domain Coordination:
-            It reads the service's tracked tables and the registry, builds the returned model itself
-            and decides no business rule. It decides no business rule. It reads only.
-
-        Side Effects:
-            It updates the service's tracked tables and, through a port, the live leg or the
-            backend; it stores no audio, transcript or phone number ever.
-
-        Error Handling:
-            A port failure propagates as its typed error with the cause attached; the method never
-            swallows it and always logs a cleanup failure before it continues.
-
-        Idempotency And Retries:
-            A repeated read returns the same tracked value; a write is not repeated because the
-            record is already in the target state.
-
-        Concurrency:
-            It is a coroutine on the one event loop; every await releases the loop and no lock is
-            held across one.
-
-        Performance Characteristics:
-            The cost is the port calls, each bounded by the HTTP timeout and retry constants, plus
-            one dictionary write per record.
-
-        Testing Support:
-            A test builds the service over the fake transport, speech and sink plus a frozen clock,
-            then asserts the tracked state, the port order and each typed failure.
-
-        Visibility:
-            Private: the service workflow calls it, and a test reaches it there.
-        """
+        """Releases one failed session and waits for failed until the cancel point."""
         with contextlib.suppress(TimeoutError):
             async with asyncio.timeout_at(until):
                 await self._release_failed(failed, delivery)
@@ -1294,58 +968,10 @@ class MediaSessionService:
     ) -> MediaSession:
         """Moves the session to failed, emits failed once and releases every attached leg.
 
-        Purpose:
-            An external failure aborts the relay without joining it, so a post that resists
-            cancellation cannot hold back the FAILED transition. The relay's own failure path does
-            not cancel itself.
-
-        Args:
-            session (MediaSession): the session this step uses.
-            release_error (PortError | None): the release error this step uses.
-
-        Returns:
-            MediaSession, built from the session record the method read or wrote. The value comes
-            from the stored session record.
-
-        Raises:
-            None: the method raises no typed error of its own.
-
-        Workflow Orchestration:
-            The method runs these steps in order: (1) self._relay_tasks.get; (2) self._abort_relay;
-            (3) self._forget_relay_when_ended; (4) self._mark_failed; (5) self._release_failed. It
-            awaits each step in order and returns when the last one answers. No step is skipped.
-            Every step is awaited. The method is one bounded step of the service workflow.
-
-        Port And Domain Coordination:
-            It reads the service's tracked tables and the registry, builds the returned model itself
-            and decides no business rule. It decides no business rule. It reads only.
-
-        Side Effects:
-            It updates the service's tracked tables and, through a port, the live leg or the
-            backend; it stores no audio, transcript or phone number ever.
-
-        Error Handling:
-            A port failure propagates as its typed error with the cause attached; the method never
-            swallows it and always logs a cleanup failure before it continues.
-
-        Idempotency And Retries:
-            A repeated read returns the same tracked value; a write is not repeated because the
-            record is already in the target state.
-
-        Concurrency:
-            It is a coroutine on the one event loop; every await releases the loop and no lock is
-            held across one.
-
-        Performance Characteristics:
-            The cost is the port calls, each bounded by the HTTP timeout and retry constants, plus
-            one dictionary write per record.
-
-        Testing Support:
-            A test builds the service over the fake transport, speech and sink plus a frozen clock,
-            then asserts the tracked state, the port order and each typed failure.
-
-        Visibility:
-            Private: the service workflow calls it, and a test reaches it there.
+        An external failure aborts the relay without joining it, so a post that resists
+        cancellation cannot hold back the FAILED transition. The relay's own failure path does not
+        cancel itself. The failed delivery starts at the transition itself, so a release that
+        stalls or is cancelled never holds it back (L-126(3), L-127(4)).
         """
         session_id = session.media_session_id
         if self._relay_tasks.get(session_id) is not asyncio.current_task():
@@ -1358,57 +984,12 @@ class MediaSessionService:
     def _mark_failed(self, session: MediaSession) -> tuple[MediaSession, asyncio.Task[None] | None]:
         """Marks a session FAILED and starts its one failed delivery, awaiting nothing.
 
-        Purpose:
-            Marks a session FAILED and starts its one failed delivery, awaiting nothing. It is one
-            bounded step of the service workflow. It returns the current session view. The method is
-            documented for this service.
-
         Args:
-            session (MediaSession): The session to fail.
+            session: The session to fail.
 
         Returns:
-            The failed view, or the terminal one when the session had already ended or been evicted,
-            and the failed delivery this transition started, or None without one.
-
-        Raises:
-            None: the method raises no typed error of its own.
-
-        Workflow Orchestration:
-            The method runs these steps in order: (1) self._registry.find; (2)
-            self._evicted_terminal; (3) self._registry.mark_failed; (4) self._clock.now_ms; (5)
-            self._track_lifecycle; (6) self._emit_lifecycle. It awaits each step in order and
-            returns when the last one answers. No step is skipped. Every step is awaited.
-
-        Port And Domain Coordination:
-            It awaits the clock, registry collaborators in the workflow's order, builds the returned
-            model itself and decides no business rule. It decides no business rule.
-
-        Side Effects:
-            It updates the service's tracked tables and, through a port, the live leg or the
-            backend; it stores no audio, transcript or phone number ever.
-
-        Error Handling:
-            A port failure propagates as its typed error with the cause attached; the method never
-            swallows it and always logs a cleanup failure before it continues.
-
-        Idempotency And Retries:
-            A repeated read returns the same tracked value; a write is not repeated because the
-            record is already in the target state.
-
-        Concurrency:
-            It is a coroutine on the one event loop; every await releases the loop and no lock is
-            held across one.
-
-        Performance Characteristics:
-            The cost is the port calls, each bounded by the HTTP timeout and retry constants, plus
-            one dictionary write per record.
-
-        Testing Support:
-            A test builds the service over the fake transport, speech and sink plus a frozen clock,
-            then asserts the tracked state, the port order and each typed failure.
-
-        Visibility:
-            Private: the service workflow calls it, and a test reaches it there.
+            The failed view, or the terminal one when the session had already ended or been
+            evicted, and the failed delivery this transition started, or None without one.
         """
         held = self._registry.find(session_id=session.media_session_id)
         if held is None:
@@ -1437,60 +1018,10 @@ class MediaSessionService:
     ) -> None:
         """Releases a failed session's legs, logs a failed release and waits for failed.
 
-        Purpose:
-            Releases a failed session's legs, logs a failed release and waits for failed. It is one
-            bounded step of the service workflow. It returns the current session view. The method is
-            documented for this service.
-
         Args:
-            failed (MediaSession): The failed view.
-            delivery (asyncio.Task[None] | None): The failed delivery its transition started, or
-                None when it had none.
-            release_error (PortError | None): A release failure the caller already met; no release
-                is retried.
-
-        Returns:
-            None. The method returns no value; its effect is the tracked state it changes. The value
-            comes from the stored session record.
-
-        Raises:
-            None: the method raises no typed error of its own.
-
-        Workflow Orchestration:
-            The method runs these steps in order: (1) self._release_legs; (2) self._wait_lifecycle.
-            It awaits each step in order and returns when the last one answers. No step is skipped.
-            Every step is awaited. The method is one bounded step of the service workflow.
-
-        Port And Domain Coordination:
-            It reads the service's tracked tables and the registry, builds the returned model itself
-            and decides no business rule. It decides no business rule. It reads only.
-
-        Side Effects:
-            It updates the service's tracked tables and, through a port, the live leg or the
-            backend; it stores no audio, transcript or phone number ever.
-
-        Error Handling:
-            A port failure propagates as its typed error with the cause attached; the method never
-            swallows it and always logs a cleanup failure before it continues.
-
-        Idempotency And Retries:
-            A repeated read returns the same tracked value; a write is not repeated because the
-            record is already in the target state.
-
-        Concurrency:
-            It is a coroutine on the one event loop; every await releases the loop and no lock is
-            held across one.
-
-        Performance Characteristics:
-            The cost is the port calls, each bounded by the HTTP timeout and retry constants, plus
-            one dictionary write per record.
-
-        Testing Support:
-            A test builds the service over the fake transport, speech and sink plus a frozen clock,
-            then asserts the tracked state, the port order and each typed failure.
-
-        Visibility:
-            Private: the service workflow calls it, and a test reaches it there.
+            failed: The failed view.
+            delivery: The failed delivery its transition started, or None when it had none.
+            release_error: A release failure the caller already met; no release is retried.
         """
         if release_error is None:
             try:
@@ -1515,56 +1046,14 @@ class MediaSessionService:
     async def _release_legs(self, session: MediaSession) -> None:
         """Releases speech then media once each, attempting both even when one fails.
 
-        Purpose:
-            Each tracked leg has one release in flight at a time and every caller awaits that task,
-            so a stop racing shutdown never releases a leg twice. It is one bounded step of the
-            service workflow.
-
-        Args:
-            session (MediaSession): the session this step uses.
-
-        Returns:
-            None. The method returns no value; its effect is the tracked state it changes. The value
-            comes from the stored session record.
-
-        Raises:
-            first_error: the failure path in this method.
-
-        Workflow Orchestration:
-            The method runs these steps in order: (1) self._awaited_release. It awaits each step in
-            order and returns when the last one answers. No step is skipped. Every step is awaited.
-            The method is one bounded step of the service workflow.
-
-        Port And Domain Coordination:
-            It reads the service's tracked tables and the registry, builds the returned model itself
-            and decides no business rule. It decides no business rule. It reads only.
-
-        Side Effects:
-            It updates the service's tracked tables and, through a port, the live leg or the
-            backend; it stores no audio, transcript or phone number ever.
-
-        Error Handling:
-            A port failure propagates as its typed error with the cause attached; the method never
-            swallows it and always logs a cleanup failure before it continues.
-
-        Idempotency And Retries:
-            A repeated read returns the same tracked value; a write is not repeated because the
-            record is already in the target state.
-
-        Concurrency:
-            It is a coroutine on the one event loop; every await releases the loop and no lock is
-            held across one.
-
-        Performance Characteristics:
-            The cost is the port calls, each bounded by the HTTP timeout and retry constants, plus
-            one dictionary write per record.
-
-        Testing Support:
-            A test builds the service over the fake transport, speech and sink plus a frozen clock,
-            then asserts the tracked state, the port order and each typed failure.
-
-        Visibility:
-            Private: the service workflow calls it, and a test reaches it there.
+        Each tracked leg has one release in flight at a time and every caller awaits that task, so
+        a stop racing shutdown never releases a leg twice. A leg stays tracked until its release
+        succeeds, so shutdown can retry it (L-126(3), L-127(4)). Once shutdown has taken a leg
+        over, a caller awaits shutdown's own task for it, the one holding the leg's retry, even
+        after the other leg's release ended, and so starts no release of its own. A release
+        shutdown cancels is shutdown's to finish: a caller that was not itself cancelled starts no
+        other release and returns, so it answers the session's recorded terminal view instead of
+        raising.
         """
         first_error: PortError | None = None
         for leg in _RELEASE_ORDER:
@@ -1586,114 +1075,21 @@ class MediaSessionService:
             raise first_error
 
     def _tracked(self, leg: _Leg) -> dict[MediaSessionId, MediaSession]:
-        """Returns the table of open legs of one kind, by session id.
-
-        Purpose:
-            Returns the table of open legs of one kind, by session id. It is one bounded step of the
-            service workflow. It returns the current session view. The method is documented for this
-            service.
-
-        Args:
-            leg (_Leg): the leg this step uses.
-
-        Returns:
-            dict[MediaSessionId, MediaSession], built from the session record the method read or
-            wrote. The value comes from the stored session record.
-
-        Raises:
-            None: the method raises no typed error of its own.
-
-        Workflow Orchestration:
-            The method reads or writes the service's tracked state in one event-loop step. It awaits
-            each step in order and returns when the last one answers. No step is skipped. Every step
-            is awaited. The method is one bounded step of the service workflow.
-
-        Port And Domain Coordination:
-            It reads the service's tracked tables and the registry, builds the returned model itself
-            and decides no business rule. It decides no business rule. It reads only.
-
-        Side Effects:
-            It updates the service's tracked tables and, through a port, the live leg or the
-            backend; it stores no audio, transcript or phone number ever.
-
-        Error Handling:
-            A port failure propagates as its typed error with the cause attached; the method never
-            swallows it and always logs a cleanup failure before it continues.
-
-        Idempotency And Retries:
-            A repeated read returns the same tracked value; a write is not repeated because the
-            record is already in the target state.
-
-        Concurrency:
-            It is a coroutine on the one event loop; every await releases the loop and no lock is
-            held across one.
-
-        Performance Characteristics:
-            The cost is the port calls, each bounded by the HTTP timeout and retry constants, plus
-            one dictionary write per record.
-
-        Testing Support:
-            A test builds the service over the fake transport, speech and sink plus a frozen clock,
-            then asserts the tracked state, the port order and each typed failure.
-
-        Visibility:
-            Private: the service workflow calls it, and a test reaches it there.
-        """
+        """Returns the table of open legs of one kind, by session id."""
         return self._speech_started if leg == "speech" else self._media_attached
 
     def _awaited_release(self, leg: _Leg, session: MediaSession) -> asyncio.Task[None] | None:
         """Returns the task a caller releasing one leg awaits.
 
-        Purpose:
-            Once shutdown has taken the leg over, that is shutdown's own task for it, which holds
-            the leg's one retry; otherwise it is the leg's one release, started when none runs.
+        Once shutdown has taken the leg over, that is shutdown's own task for it, which holds the
+        leg's one retry; otherwise it is the leg's one release, started when none runs.
 
         Args:
-            leg (_Leg): Which of the session's two legs to release.
-            session (MediaSession): The session the leg belongs to.
+            leg: Which of the session's two legs to release.
+            session: The session the leg belongs to.
 
         Returns:
             The task to await, or None when the leg is not tracked and shutdown never took it.
-
-        Raises:
-            None: the method raises no typed error of its own.
-
-        Workflow Orchestration:
-            The method runs these steps in order: (1) self._shutdown_legs.get; (2)
-            self._release_task. It awaits each step in order and returns when the last one answers.
-            No step is skipped. Every step is awaited. The method is one bounded step of the service
-            workflow.
-
-        Port And Domain Coordination:
-            It reads the service's tracked tables and the registry, builds the returned model itself
-            and decides no business rule. It decides no business rule. It reads only.
-
-        Side Effects:
-            It updates the service's tracked tables and, through a port, the live leg or the
-            backend; it stores no audio, transcript or phone number ever.
-
-        Error Handling:
-            A port failure propagates as its typed error with the cause attached; the method never
-            swallows it and always logs a cleanup failure before it continues.
-
-        Idempotency And Retries:
-            A repeated read returns the same tracked value; a write is not repeated because the
-            record is already in the target state.
-
-        Concurrency:
-            It is a coroutine on the one event loop; every await releases the loop and no lock is
-            held across one.
-
-        Performance Characteristics:
-            The cost is the port calls, each bounded by the HTTP timeout and retry constants, plus
-            one dictionary write per record.
-
-        Testing Support:
-            A test builds the service over the fake transport, speech and sink plus a frozen clock,
-            then asserts the tracked state, the port order and each typed failure.
-
-        Visibility:
-            Private: the service workflow calls it, and a test reaches it there.
         """
         owned = self._shutdown_legs.get((leg, session.media_session_id))
         return owned if owned is not None else self._release_task(leg, session)
@@ -1701,57 +1097,17 @@ class MediaSessionService:
     def _release_task(self, leg: _Leg, session: MediaSession) -> asyncio.Task[None] | None:
         """Returns the release in flight for one tracked leg, starting it when none runs.
 
-        Purpose:
-            The release stays in _leg_releases until it ends, whatever ends it, and only its own end
-            removes it, so a release no cancellation stopped is still the one a later caller joins.
+        The release stays in _leg_releases until it ends, whatever ends it, and only its own end
+        removes it, so a release no cancellation stopped is still the one a later caller joins. An
+        entry whose release has ended but is not yet removed counts as none, so a retry that
+        follows a release failing at once starts a new one.
 
         Args:
-            leg (_Leg): Which of the session's two legs to release.
-            session (MediaSession): The session the leg belongs to.
+            leg: Which of the session's two legs to release.
+            session: The session the leg belongs to.
 
         Returns:
-            The leg's one release task, or None when the leg is not tracked. The value comes from
-            the stored session record.
-
-        Raises:
-            None: the method raises no typed error of its own.
-
-        Workflow Orchestration:
-            The method runs these steps in order: (1) self._tracked; (2) self._leg_releases.get; (3)
-            self._release_leg. It awaits each step in order and returns when the last one answers.
-            No step is skipped. Every step is awaited. The method is one bounded step of the service
-            workflow.
-
-        Port And Domain Coordination:
-            It reads the service's tracked tables and the registry, builds the returned model itself
-            and decides no business rule. It decides no business rule. It reads only.
-
-        Side Effects:
-            It updates the service's tracked tables and, through a port, the live leg or the
-            backend; it stores no audio, transcript or phone number ever.
-
-        Error Handling:
-            A port failure propagates as its typed error with the cause attached; the method never
-            swallows it and always logs a cleanup failure before it continues.
-
-        Idempotency And Retries:
-            A repeated read returns the same tracked value; a write is not repeated because the
-            record is already in the target state.
-
-        Concurrency:
-            It is a coroutine on the one event loop; every await releases the loop and no lock is
-            held across one.
-
-        Performance Characteristics:
-            The cost is the port calls, each bounded by the HTTP timeout and retry constants, plus
-            one dictionary write per record.
-
-        Testing Support:
-            A test builds the service over the fake transport, speech and sink plus a frozen clock,
-            then asserts the tracked state, the port order and each typed failure.
-
-        Visibility:
-            Private: the service workflow calls it, and a test reaches it there.
+            The leg's one release task, or None when the leg is not tracked.
         """
         session_id = session.media_session_id
         if session_id not in self._tracked(leg):
@@ -1767,119 +1123,12 @@ class MediaSessionService:
     def _forget_release(
         self, key: tuple[_Leg, MediaSessionId], release: asyncio.Task[None]
     ) -> None:
-        """Untracks a release that ended while its leg still holds that release.
-
-        Purpose:
-            Untracks a release that ended while its leg still holds that release. It is one bounded
-            step of the service workflow. It returns the current session view. The method is
-            documented for this service.
-
-        Args:
-            key (tuple[_Leg, MediaSessionId]): the key this step uses.
-            release (asyncio.Task[None]): the release this step uses.
-
-        Returns:
-            None. The method returns no value; its effect is the tracked state it changes. The value
-            comes from the stored session record.
-
-        Raises:
-            None: the method raises no typed error of its own.
-
-        Workflow Orchestration:
-            The method runs these steps in order: (1) self._leg_releases.get. It awaits each step in
-            order and returns when the last one answers. No step is skipped. Every step is awaited.
-            The method is one bounded step of the service workflow.
-
-        Port And Domain Coordination:
-            It reads the service's tracked tables and the registry, builds the returned model itself
-            and decides no business rule. It decides no business rule. It reads only.
-
-        Side Effects:
-            It updates the service's tracked tables and, through a port, the live leg or the
-            backend; it stores no audio, transcript or phone number ever.
-
-        Error Handling:
-            A port failure propagates as its typed error with the cause attached; the method never
-            swallows it and always logs a cleanup failure before it continues.
-
-        Idempotency And Retries:
-            A repeated read returns the same tracked value; a write is not repeated because the
-            record is already in the target state.
-
-        Concurrency:
-            It is a coroutine on the one event loop; every await releases the loop and no lock is
-            held across one.
-
-        Performance Characteristics:
-            The cost is the port calls, each bounded by the HTTP timeout and retry constants, plus
-            one dictionary write per record.
-
-        Testing Support:
-            A test builds the service over the fake transport, speech and sink plus a frozen clock,
-            then asserts the tracked state, the port order and each typed failure.
-
-        Visibility:
-            Private: the service workflow calls it, and a test reaches it there.
-        """
+        """Untracks a release that ended, only while its leg's entry is that release."""
         if self._leg_releases.get(key) is release:
             del self._leg_releases[key]
 
     async def _release_leg(self, leg: _Leg, session: MediaSession) -> None:
-        """Releases one leg and untracks it only once the release succeeded (L-126(3)).
-
-        Purpose:
-            Releases one leg and untracks it only once the release succeeded (L-126(3)). It is one
-            bounded step of the service workflow. It returns the current session view. The method is
-            documented for this service.
-
-        Args:
-            leg (_Leg): the leg this step uses.
-            session (MediaSession): the session this step uses.
-
-        Returns:
-            None. The method returns no value; its effect is the tracked state it changes. The value
-            comes from the stored session record.
-
-        Raises:
-            None: the method raises no typed error of its own.
-
-        Workflow Orchestration:
-            The method runs these steps in order: (1) self._speech.stop; (2) self._transport.detach;
-            (3) self._tracked; (4) self._tracked(leg).pop. It awaits each step in order and returns
-            when the last one answers. No step is skipped. Every step is awaited. The method is one
-            bounded step of the service workflow.
-
-        Port And Domain Coordination:
-            It awaits the speech, transport collaborators in the workflow's order, builds the
-            returned model itself and decides no business rule. It decides no business rule.
-
-        Side Effects:
-            It updates the service's tracked tables and, through a port, the live leg or the
-            backend; it stores no audio, transcript or phone number ever.
-
-        Error Handling:
-            A port failure propagates as its typed error with the cause attached; the method never
-            swallows it and always logs a cleanup failure before it continues.
-
-        Idempotency And Retries:
-            A repeated read returns the same tracked value; a write is not repeated because the
-            record is already in the target state.
-
-        Concurrency:
-            It is a coroutine on the one event loop; every await releases the loop and no lock is
-            held across one.
-
-        Performance Characteristics:
-            The cost is the port calls, each bounded by the HTTP timeout and retry constants, plus
-            one dictionary write per record.
-
-        Testing Support:
-            A test builds the service over the fake transport, speech and sink plus a frozen clock,
-            then asserts the tracked state, the port order and each typed failure.
-
-        Visibility:
-            Private: the service workflow calls it, and a test reaches it there.
-        """
+        """Releases one leg and untracks it only once the release succeeded (L-126(3))."""
         if leg == "speech":
             await self._speech.stop(session)
         else:
@@ -1889,56 +1138,17 @@ class MediaSessionService:
     def _release_tracked_legs(self, *, until: float) -> list[asyncio.Task[None]]:
         """Starts, or joins, every tracked leg's release, each with its own last retry.
 
-        Purpose:
-            Each task is recorded as shutdown's for its leg, so from here a stop or a failed
-            session's wait consumes its outcome instead of starting a release (L-127(4)). It is one
-            bounded step of the service workflow.
+        Each task is recorded as shutdown's for its leg, so from here a stop or a failed
+        session's wait consumes its outcome instead of starting a release (L-127(4)). A leg whose
+        task from an earlier shutdown is still running keeps that task, its retry included: a
+        second shutdown joins it instead of starting another, so overlapping shutdowns never
+        detach a leg a third time.
 
         Args:
-            until (float): The cancel point; a leg's retry starts only before it.
+            until: The cancel point; a leg's retry starts only before it.
 
         Returns:
             One task per tracked leg, which waits for its release and retries it once on failure.
-
-        Raises:
-            None: the method raises no typed error of its own.
-
-        Workflow Orchestration:
-            The method runs these steps in order: (1) self._tracked; (2) self._tracked(leg).values;
-            (3) self._shutdown_legs.get; (4) self._release_task; (5) self._retry_release. It awaits
-            each step in order and returns when the last one answers. No step is skipped. Every step
-            is awaited. The method is one bounded step of the service workflow.
-
-        Port And Domain Coordination:
-            It reads the service's tracked tables and the registry, builds the returned model itself
-            and decides no business rule. It decides no business rule. It reads only.
-
-        Side Effects:
-            It updates the service's tracked tables and, through a port, the live leg or the
-            backend; it stores no audio, transcript or phone number ever.
-
-        Error Handling:
-            A port failure propagates as its typed error with the cause attached; the method never
-            swallows it and always logs a cleanup failure before it continues.
-
-        Idempotency And Retries:
-            A repeated read returns the same tracked value; a write is not repeated because the
-            record is already in the target state.
-
-        Concurrency:
-            It is a coroutine on the one event loop; every await releases the loop and no lock is
-            held across one.
-
-        Performance Characteristics:
-            The cost is the port calls, each bounded by the HTTP timeout and retry constants, plus
-            one dictionary write per record.
-
-        Testing Support:
-            A test builds the service over the fake transport, speech and sink plus a frozen clock,
-            then asserts the tracked state, the port order and each typed failure.
-
-        Visibility:
-            Private: the service workflow calls it, and a test reaches it there.
         """
         legs: list[asyncio.Task[None]] = []
         for leg in _RELEASE_ORDER:
@@ -1966,58 +1176,10 @@ class MediaSessionService:
     ) -> None:
         """Waits for one leg's shutdown release and retries it once if it fails in time.
 
-        Purpose:
-            This task alone owns the leg's retry; every other caller awaits this task, so shutdown
-            detaches a leg at most twice. It is one bounded step of the service workflow.
-
-        Args:
-            leg (_Leg): the leg this step uses.
-            session (MediaSession): the session this step uses.
-            release (asyncio.Task[None]): the release this step uses.
-            until (float): the until this step uses.
-
-        Returns:
-            None. The method returns no value; its effect is the tracked state it changes. The value
-            comes from the stored session record.
-
-        Raises:
-            None: the method raises no typed error of its own.
-
-        Workflow Orchestration:
-            The method runs these steps in order: (1) self._release_task. It awaits each step in
-            order and returns when the last one answers. No step is skipped. Every step is awaited.
-            The method is one bounded step of the service workflow.
-
-        Port And Domain Coordination:
-            It reads the service's tracked tables and the registry, builds the returned model itself
-            and decides no business rule. It decides no business rule. It reads only.
-
-        Side Effects:
-            It updates the service's tracked tables and, through a port, the live leg or the
-            backend; it stores no audio, transcript or phone number ever.
-
-        Error Handling:
-            A port failure propagates as its typed error with the cause attached; the method never
-            swallows it and always logs a cleanup failure before it continues.
-
-        Idempotency And Retries:
-            A repeated read returns the same tracked value; a write is not repeated because the
-            record is already in the target state.
-
-        Concurrency:
-            It is a coroutine on the one event loop; every await releases the loop and no lock is
-            held across one.
-
-        Performance Characteristics:
-            The cost is the port calls, each bounded by the HTTP timeout and retry constants, plus
-            one dictionary write per record.
-
-        Testing Support:
-            A test builds the service over the fake transport, speech and sink plus a frozen clock,
-            then asserts the tracked state, the port order and each typed failure.
-
-        Visibility:
-            Private: the service workflow calls it, and a test reaches it there.
+        This task alone owns the leg's retry; every other caller awaits this task, so shutdown
+        detaches a leg at most twice. The retry follows this leg's own failure, never another
+        leg's, so a leg whose first attempt fails is released again even when no other session or
+        leg is left (L-127(4)).
         """
         try:
             await release
@@ -2029,59 +1191,7 @@ class MediaSessionService:
                 await retry
 
     def _start_relay(self, session: MediaSession) -> None:
-        """Starts the one relay task that forwards a session's segments (L-111).
-
-        Purpose:
-            Starts the one relay task that forwards a session's segments (L-111). It is one bounded
-            step of the service workflow. It returns the current session view. The method is
-            documented for this service.
-
-        Args:
-            session (MediaSession): the session this step uses.
-
-        Returns:
-            None. The method returns no value; its effect is the tracked state it changes. The value
-            comes from the stored session record.
-
-        Raises:
-            None: the method raises no typed error of its own.
-
-        Workflow Orchestration:
-            The method runs these steps in order: (1) self._feed_relay; (2) self._run_relay. It
-            awaits each step in order and returns when the last one answers. No step is skipped.
-            Every step is awaited. The method is one bounded step of the service workflow.
-
-        Port And Domain Coordination:
-            It reads the service's tracked tables and the registry, builds the returned model itself
-            and decides no business rule. It decides no business rule. It reads only.
-
-        Side Effects:
-            It updates the service's tracked tables and, through a port, the live leg or the
-            backend; it stores no audio, transcript or phone number ever.
-
-        Error Handling:
-            A port failure propagates as its typed error with the cause attached; the method never
-            swallows it and always logs a cleanup failure before it continues.
-
-        Idempotency And Retries:
-            A repeated read returns the same tracked value; a write is not repeated because the
-            record is already in the target state.
-
-        Concurrency:
-            It is a coroutine on the one event loop; every await releases the loop and no lock is
-            held across one.
-
-        Performance Characteristics:
-            The cost is the port calls, each bounded by the HTTP timeout and retry constants, plus
-            one dictionary write per record.
-
-        Testing Support:
-            A test builds the service over the fake transport, speech and sink plus a frozen clock,
-            then asserts the tracked state, the port order and each typed failure.
-
-        Visibility:
-            Private: the service workflow calls it, and a test reaches it there.
-        """
+        """Starts the one relay task that forwards a session's segments (L-111)."""
         queue: asyncio.Queue[TranscriptSegment | None] = asyncio.Queue(
             maxsize=TRANSCRIPT_QUEUE_SIZE
         )
@@ -2110,60 +1220,10 @@ class MediaSessionService:
     ) -> None:
         """Feeds a bounded queue from the speech port and posts each segment in order.
 
-        Purpose:
-            The stream lasts as long as the leg. The provider's explicit close ends the LIVE session
-            through the closed path; any other end or failure fails it through the one failure path
-            (L-126(3), L-130(2), L-133(1)).
-
-        Args:
-            session (MediaSession): the session this step uses.
-            queue (asyncio.Queue[TranscriptSegment | None]): the queue this step uses.
-            producer (asyncio.Task[None]): the producer this step uses.
-            stop_event (asyncio.Event): the stop event this step uses.
-
-        Returns:
-            None. The method returns no value; its effect is the tracked state it changes. The value
-            comes from the stored session record.
-
-        Raises:
-            None: the method raises no typed error of its own.
-
-        Workflow Orchestration:
-            The method runs these steps in order: (1) self._consume_relay_queue; (2)
-            self._handle_relay_error; (3) self._close_after_relay; (4) self._cleanup_relay. It
-            awaits each step in order and returns when the last one answers. No step is skipped.
-            Every step is awaited. The method is one bounded step of the service workflow.
-
-        Port And Domain Coordination:
-            It reads the service's tracked tables and the registry, builds the returned model itself
-            and decides no business rule. It decides no business rule. It reads only.
-
-        Side Effects:
-            It updates the service's tracked tables and, through a port, the live leg or the
-            backend; it stores no audio, transcript or phone number ever.
-
-        Error Handling:
-            A port failure propagates as its typed error with the cause attached; the method never
-            swallows it and always logs a cleanup failure before it continues.
-
-        Idempotency And Retries:
-            A repeated read returns the same tracked value; a write is not repeated because the
-            record is already in the target state.
-
-        Concurrency:
-            It is a coroutine on the one event loop; every await releases the loop and no lock is
-            held across one.
-
-        Performance Characteristics:
-            The cost is the port calls, each bounded by the HTTP timeout and retry constants, plus
-            one dictionary write per record.
-
-        Testing Support:
-            A test builds the service over the fake transport, speech and sink plus a frozen clock,
-            then asserts the tracked state, the port order and each typed failure.
-
-        Visibility:
-            Private: the service workflow calls it, and a test reaches it there.
+        The stream lasts as long as the leg. The provider's explicit close ends the LIVE session
+        through the closed path; any other end or failure fails it through the one failure path
+        (L-126(3), L-130(2), L-133(1)). A stop sets stop_event, so the relay takes no new segment,
+        delivers what is already queued and then returns (L-136).
         """
         try:
             try:
@@ -2188,63 +1248,7 @@ class MediaSessionService:
         producer: asyncio.Task[None],
         stop_event: asyncio.Event,
     ) -> None:
-        """Forwards queued segments in order until stop or producer completion.
-
-        Purpose:
-            Forwards queued segments in order until stop or producer completion. It is one bounded
-            step of the service workflow. It returns the current session view. The method is
-            documented for this service.
-
-        Args:
-            session (MediaSession): the session this step uses.
-            queue (asyncio.Queue[TranscriptSegment | None]): the queue this step uses.
-            producer (asyncio.Task[None]): the producer this step uses.
-            stop_event (asyncio.Event): the stop event this step uses.
-
-        Returns:
-            None. The method returns no value; its effect is the tracked state it changes. The value
-            comes from the stored session record.
-
-        Raises:
-            error: the failure path in this method.
-
-        Workflow Orchestration:
-            The method runs these steps in order: (1) self._relay_in_flight.add; (2)
-            self._relay_in_flight.discard. It awaits each step in order and returns when the last
-            one answers. No step is skipped. Every step is awaited. The method is one bounded step
-            of the service workflow.
-
-        Port And Domain Coordination:
-            It reads the service's tracked tables and the registry, builds the returned model itself
-            and decides no business rule. It decides no business rule. It reads only.
-
-        Side Effects:
-            It updates the service's tracked tables and, through a port, the live leg or the
-            backend; it stores no audio, transcript or phone number ever.
-
-        Error Handling:
-            A port failure propagates as its typed error with the cause attached; the method never
-            swallows it and always logs a cleanup failure before it continues.
-
-        Idempotency And Retries:
-            A repeated read returns the same tracked value; a write is not repeated because the
-            record is already in the target state.
-
-        Concurrency:
-            It is a coroutine on the one event loop; every await releases the loop and no lock is
-            held across one.
-
-        Performance Characteristics:
-            The cost is the port calls, each bounded by the HTTP timeout and retry constants, plus
-            one dictionary write per record.
-
-        Testing Support:
-            A test builds the service over the fake transport, speech and sink plus a frozen clock,
-            then asserts the tracked state, the port order and each typed failure.
-
-        Visibility:
-            Private: the service workflow calls it, and a test reaches it there.
-        """
+        """Forwards queued segments in order until stop or producer completion."""
         session_id = session.media_session_id
         while True:
             if (producer.done() or stop_event.is_set()) and queue.empty():
@@ -2265,61 +1269,7 @@ class MediaSessionService:
                 raise error
 
     async def _handle_relay_error(self, session: MediaSession, error: Exception) -> None:
-        """Logs only the code and fails a live session when the relay errors (L-130(2)).
-
-        Purpose:
-            Logs only the code and fails a live session when the relay errors (L-130(2)). It is one
-            bounded step of the service workflow. It returns the current session view. The method is
-            documented for this service.
-
-        Args:
-            session (MediaSession): the session this step uses.
-            error (Exception): the error this step uses.
-
-        Returns:
-            None. The method returns no value; its effect is the tracked state it changes. The value
-            comes from the stored session record.
-
-        Raises:
-            None: the method raises no typed error of its own.
-
-        Workflow Orchestration:
-            The method runs these steps in order: (1) self._registry.find; (2)
-            self._relay_failing.add; (3) self._fail_session. It awaits each step in order and
-            returns when the last one answers. No step is skipped. Every step is awaited. The method
-            is one bounded step of the service workflow.
-
-        Port And Domain Coordination:
-            It awaits the registry collaborators in the workflow's order, builds the returned model
-            itself and decides no business rule. It decides no business rule. It reads only.
-
-        Side Effects:
-            It updates the service's tracked tables and, through a port, the live leg or the
-            backend; it stores no audio, transcript or phone number ever.
-
-        Error Handling:
-            A port failure propagates as its typed error with the cause attached; the method never
-            swallows it and always logs a cleanup failure before it continues.
-
-        Idempotency And Retries:
-            A repeated read returns the same tracked value; a write is not repeated because the
-            record is already in the target state.
-
-        Concurrency:
-            It is a coroutine on the one event loop; every await releases the loop and no lock is
-            held across one.
-
-        Performance Characteristics:
-            The cost is the port calls, each bounded by the HTTP timeout and retry constants, plus
-            one dictionary write per record.
-
-        Testing Support:
-            A test builds the service over the fake transport, speech and sink plus a frozen clock,
-            then asserts the tracked state, the port order and each typed failure.
-
-        Visibility:
-            Private: the service workflow calls it, and a test reaches it there.
-        """
+        """Logs only the code and fails a live session when the relay errors (L-130(2))."""
         # L-130(2): the exception text is never logged (it may quote call data); one
         # session_failed line carries the code only, then the one failure path fails the
         # session, unless a stop owns it.
@@ -2337,60 +1287,7 @@ class MediaSessionService:
             await self._fail_session(session)
 
     async def _close_after_relay(self, session: MediaSession, *, stop_event: asyncio.Event) -> None:
-        """Closes a LIVE session after the provider's explicit close signal (L-133(1)).
-
-        Purpose:
-            Closes a LIVE session after the provider's explicit close signal (L-133(1)). It is one
-            bounded step of the service workflow. It returns the current session view. The method is
-            documented for this service.
-
-        Args:
-            session (MediaSession): the session this step uses.
-            stop_event (asyncio.Event): the stop event this step uses.
-
-        Returns:
-            None. The method returns no value; its effect is the tracked state it changes. The value
-            comes from the stored session record.
-
-        Raises:
-            None: the method raises no typed error of its own.
-
-        Workflow Orchestration:
-            The method runs these steps in order: (1) self._registry.find. It awaits each step in
-            order and returns when the last one answers. No step is skipped. Every step is awaited.
-            The method is one bounded step of the service workflow.
-
-        Port And Domain Coordination:
-            It awaits the registry collaborators in the workflow's order, builds the returned model
-            itself and decides no business rule. It decides no business rule. It reads only.
-
-        Side Effects:
-            It updates the service's tracked tables and, through a port, the live leg or the
-            backend; it stores no audio, transcript or phone number ever.
-
-        Error Handling:
-            A port failure propagates as its typed error with the cause attached; the method never
-            swallows it and always logs a cleanup failure before it continues.
-
-        Idempotency And Retries:
-            A repeated read returns the same tracked value; a write is not repeated because the
-            record is already in the target state.
-
-        Concurrency:
-            It is a coroutine on the one event loop; every await releases the loop and no lock is
-            held across one.
-
-        Performance Characteristics:
-            The cost is the port calls, each bounded by the HTTP timeout and retry constants, plus
-            one dictionary write per record.
-
-        Testing Support:
-            A test builds the service over the fake transport, speech and sink plus a frozen clock,
-            then asserts the tracked state, the port order and each typed failure.
-
-        Visibility:
-            Private: the service workflow calls it, and a test reaches it there.
-        """
+        """Closes a LIVE session after the provider's explicit close signal (L-133(1))."""
         if stop_event.is_set():
             # L-136: the stop owns the close; the relay only drained what was already queued.
             return
@@ -2408,58 +1305,9 @@ class MediaSessionService:
     ) -> None:
         """Cancels the producer and removes relay tracking.
 
-        Purpose:
-            A join of the producer that ends in a cancellation, as it does when shutdown aborted
-            both and the producer outlasted those aborts, leaves the pair to be untracked once both
-            tasks have ended (L-111).
-
-        Args:
-            session_id (MediaSessionId): the session id this step uses.
-            producer (asyncio.Task[None]): the producer this step uses.
-
-        Returns:
-            None. The method returns no value; its effect is the tracked state it changes. The value
-            comes from the stored session record.
-
-        Raises:
-            None: the method raises no typed error of its own.
-
-        Workflow Orchestration:
-            The method runs these steps in order: (1) self._forget_relay_when_ended; (2)
-            self._forget_relay. It awaits each step in order and returns when the last one answers.
-            No step is skipped. Every step is awaited. The method is one bounded step of the service
-            workflow.
-
-        Port And Domain Coordination:
-            It reads the service's tracked tables and the registry, builds the returned model itself
-            and decides no business rule. It decides no business rule. It reads only.
-
-        Side Effects:
-            It updates the service's tracked tables and, through a port, the live leg or the
-            backend; it stores no audio, transcript or phone number ever.
-
-        Error Handling:
-            A port failure propagates as its typed error with the cause attached; the method never
-            swallows it and always logs a cleanup failure before it continues.
-
-        Idempotency And Retries:
-            A repeated read returns the same tracked value; a write is not repeated because the
-            record is already in the target state.
-
-        Concurrency:
-            It is a coroutine on the one event loop; every await releases the loop and no lock is
-            held across one.
-
-        Performance Characteristics:
-            The cost is the port calls, each bounded by the HTTP timeout and retry constants, plus
-            one dictionary write per record.
-
-        Testing Support:
-            A test builds the service over the fake transport, speech and sink plus a frozen clock,
-            then asserts the tracked state, the port order and each typed failure.
-
-        Visibility:
-            Private: the service workflow calls it, and a test reaches it there.
+        A join of the producer that ends in a cancellation, as it does when shutdown aborted both
+        and the producer outlasted those aborts, leaves the pair to be untracked once both tasks
+        have ended (L-111).
         """
         producer.cancel()
         try:
@@ -2477,61 +1325,7 @@ class MediaSessionService:
         queue: asyncio.Queue[TranscriptSegment | None],
         stop_event: asyncio.Event,
     ) -> None:
-        """Reads the speech segments into the bounded queue until a stop asks.
-
-        Purpose:
-            Reads the speech segments into the bounded queue until a stop asks. It is one bounded
-            step of the service workflow. It returns the current session view. The method is
-            documented for this service.
-
-        Args:
-            session (MediaSession): the session this step uses.
-            queue (asyncio.Queue[TranscriptSegment | None]): the queue this step uses.
-            stop_event (asyncio.Event): the stop event this step uses.
-
-        Returns:
-            None. The method returns no value; its effect is the tracked state it changes. The value
-            comes from the stored session record.
-
-        Raises:
-            None: the method raises no typed error of its own.
-
-        Workflow Orchestration:
-            The method runs these steps in order: (1) self._speech.segments. It awaits each step in
-            order and returns when the last one answers. No step is skipped. Every step is awaited.
-            The method is one bounded step of the service workflow.
-
-        Port And Domain Coordination:
-            It awaits the speech collaborators in the workflow's order, builds the returned model
-            itself and decides no business rule. It decides no business rule. It reads only.
-
-        Side Effects:
-            It updates the service's tracked tables and, through a port, the live leg or the
-            backend; it stores no audio, transcript or phone number ever.
-
-        Error Handling:
-            A port failure propagates as its typed error with the cause attached; the method never
-            swallows it and always logs a cleanup failure before it continues.
-
-        Idempotency And Retries:
-            A repeated read returns the same tracked value; a write is not repeated because the
-            record is already in the target state.
-
-        Concurrency:
-            It is a coroutine on the one event loop; every await releases the loop and no lock is
-            held across one.
-
-        Performance Characteristics:
-            The cost is the port calls, each bounded by the HTTP timeout and retry constants, plus
-            one dictionary write per record.
-
-        Testing Support:
-            A test builds the service over the fake transport, speech and sink plus a frozen clock,
-            then asserts the tracked state, the port order and each typed failure.
-
-        Visibility:
-            Private: the service workflow calls it, and a test reaches it there.
-        """
+        """Reads the speech port's segments into the bounded queue until a stop asks."""
         try:
             async for segment in self._speech.segments(session):
                 if stop_event.is_set():
@@ -2545,59 +1339,13 @@ class MediaSessionService:
                     queue.put_nowait(None)
 
     async def _drain_relay(self, session_id: MediaSessionId) -> int:
-        """Stops new segments, drains the queue for RELAY_DRAIN_SECONDS, then cancels.
+        """Stops new segments, drains the queue up to RELAY_DRAIN_SECONDS, then cancels.
 
-        Purpose:
-            A relay that has already started failing its session is never cancelled by the bound:
-            the drain waits for that release to finish (L-136). It is one bounded step of the
-            service workflow.
-
-        Args:
-            session_id (MediaSessionId): the session id this step uses.
+        A relay that has already started failing its session is never cancelled by the bound:
+        the drain waits for that release to finish (L-136).
 
         Returns:
             The number of segments still queued or in flight when the drain bound expired (L-136).
-
-        Raises:
-            None: the method raises no typed error of its own.
-
-        Workflow Orchestration:
-            The method runs these steps in order: (1) self._relay_tasks.get; (2)
-            self._relay_stop_events.get; (3) self._relay_queues.get; (4) self._abort_relay; (5)
-            self._forget_relay_when_ended. It awaits each step in order and returns when the last
-            one answers. No step is skipped. Every step is awaited. The method is one bounded step
-            of the service workflow.
-
-        Port And Domain Coordination:
-            It reads the service's tracked tables and the registry, builds the returned model itself
-            and decides no business rule. It decides no business rule. It reads only.
-
-        Side Effects:
-            It updates the service's tracked tables and, through a port, the live leg or the
-            backend; it stores no audio, transcript or phone number ever.
-
-        Error Handling:
-            A port failure propagates as its typed error with the cause attached; the method never
-            swallows it and always logs a cleanup failure before it continues.
-
-        Idempotency And Retries:
-            A repeated read returns the same tracked value; a write is not repeated because the
-            record is already in the target state.
-
-        Concurrency:
-            It is a coroutine on the one event loop; every await releases the loop and no lock is
-            held across one.
-
-        Performance Characteristics:
-            The cost is the port calls, each bounded by the HTTP timeout and retry constants, plus
-            one dictionary write per record.
-
-        Testing Support:
-            A test builds the service over the fake transport, speech and sink plus a frozen clock,
-            then asserts the tracked state, the port order and each typed failure.
-
-        Visibility:
-            Private: the service workflow calls it, and a test reaches it there.
         """
         task = self._relay_tasks.get(session_id)
         if task is None or task is asyncio.current_task() or session_id in self._relay_aborted:
@@ -2630,60 +1378,18 @@ class MediaSessionService:
         return 0
 
     def _abort_relay(self, session_id: MediaSessionId) -> tuple[list[asyncio.Task[None]], int]:
-        """Stops new posts, counts drops and cancels both relay tasks unawaited.
+        """Stops new posts, counts drops and cancels both relay tasks without awaiting.
 
-        Purpose:
-            A relay cancelled before its first step never runs its own cleanup, so its producer is
-            cancelled here too. It is one bounded step of the service workflow. It returns the
-            current session view.
+        A relay cancelled before its first step never runs its own cleanup, so its producer is
+        cancelled here too. A task already being cancelled is not asked again, so a second request
+        never cuts the relay's own cleanup short (L-127).
 
         Args:
-            session_id (MediaSessionId): The session whose relay tasks to cancel.
+            session_id: The session whose relay tasks to cancel.
 
         Returns:
-            The relay tasks, still tracked, and the count of queued and in-flight segments abandoned
-            by this abort (L-136).
-
-        Raises:
-            None: the method raises no typed error of its own.
-
-        Workflow Orchestration:
-            The method runs these steps in order: (1) self._relay_producers.get; (2)
-            self._relay_tasks.get; (3) self._relay_aborted.add; (4)
-            self._relay_stop_events[session_id].set; (5) self._discard_relay_queue. It awaits each
-            step in order and returns when the last one answers. No step is skipped. Every step is
-            awaited. The method is one bounded step of the service workflow.
-
-        Port And Domain Coordination:
-            It reads the service's tracked tables and the registry, builds the returned model itself
-            and decides no business rule. It decides no business rule. It reads only.
-
-        Side Effects:
-            It updates the service's tracked tables and, through a port, the live leg or the
-            backend; it stores no audio, transcript or phone number ever.
-
-        Error Handling:
-            A port failure propagates as its typed error with the cause attached; the method never
-            swallows it and always logs a cleanup failure before it continues.
-
-        Idempotency And Retries:
-            A repeated read returns the same tracked value; a write is not repeated because the
-            record is already in the target state.
-
-        Concurrency:
-            It is a coroutine on the one event loop; every await releases the loop and no lock is
-            held across one.
-
-        Performance Characteristics:
-            The cost is the port calls, each bounded by the HTTP timeout and retry constants, plus
-            one dictionary write per record.
-
-        Testing Support:
-            A test builds the service over the fake transport, speech and sink plus a frozen clock,
-            then asserts the tracked state, the port order and each typed failure.
-
-        Visibility:
-            Private: the service workflow calls it, and a test reaches it there.
+            The relay tasks, still tracked, and the count of queued and in-flight segments
+            abandoned by this abort (L-136).
         """
         tasks = [
             task
@@ -2704,59 +1410,7 @@ class MediaSessionService:
 
     @staticmethod
     def _discard_relay_queue(queue: asyncio.Queue[TranscriptSegment | None]) -> int:
-        """Drops queued segments unread and counts them, excluding the wakeup sentinel.
-
-        Purpose:
-            Drops queued segments unread and counts them, excluding the wakeup sentinel. It is one
-            bounded step of the service workflow. It returns the current session view. The method is
-            documented for this service.
-
-        Args:
-            queue (asyncio.Queue[TranscriptSegment | None]): the queue this step uses.
-
-        Returns:
-            int, built from the session record the method read or wrote. The value comes from the
-            stored session record.
-
-        Raises:
-            None: the method raises no typed error of its own.
-
-        Workflow Orchestration:
-            The method reads or writes the service's tracked state in one event-loop step. It awaits
-            each step in order and returns when the last one answers. No step is skipped. Every step
-            is awaited. The method is one bounded step of the service workflow.
-
-        Port And Domain Coordination:
-            It reads the service's tracked tables and the registry, builds the returned model itself
-            and decides no business rule. It decides no business rule. It reads only.
-
-        Side Effects:
-            It updates the service's tracked tables and, through a port, the live leg or the
-            backend; it stores no audio, transcript or phone number ever.
-
-        Error Handling:
-            A port failure propagates as its typed error with the cause attached; the method never
-            swallows it and always logs a cleanup failure before it continues.
-
-        Idempotency And Retries:
-            A repeated read returns the same tracked value; a write is not repeated because the
-            record is already in the target state.
-
-        Concurrency:
-            It is a coroutine on the one event loop; every await releases the loop and no lock is
-            held across one.
-
-        Performance Characteristics:
-            The cost is the port calls, each bounded by the HTTP timeout and retry constants, plus
-            one dictionary write per record.
-
-        Testing Support:
-            A test builds the service over the fake transport, speech and sink plus a frozen clock,
-            then asserts the tracked state, the port order and each typed failure.
-
-        Visibility:
-            Private: the service workflow calls it, and a test reaches it there.
-        """
+        """Drops queued segments unread and counts them, excluding the wakeup sentinel."""
         dropped = 0
         while not queue.empty():
             item = queue.get_nowait()
@@ -2767,58 +1421,7 @@ class MediaSessionService:
     def _forget_relay(self, session_id: MediaSessionId) -> None:
         """Removes one session's relay tracking once its relay and producer have ended.
 
-        Purpose:
-            A segment still queued is dropped unread, so no transcript text outlives the relay
-            (L-111). It is one bounded step of the service workflow. It returns the current session
-            view.
-
-        Args:
-            session_id (MediaSessionId): the session id this step uses.
-
-        Returns:
-            None. The method returns no value; its effect is the tracked state it changes. The value
-            comes from the stored session record.
-
-        Raises:
-            None: the method raises no typed error of its own.
-
-        Workflow Orchestration:
-            The method runs these steps in order: (1) self._relay_tasks.pop; (2)
-            self._relay_producers.pop; (3) self._relay_stop_events.pop; (4)
-            self._relay_aborted.discard; (5) self._relay_in_flight.discard; (6)
-            self._relay_failing.discard. It awaits each step in order and returns when the last one
-            answers. No step is skipped. Every step is awaited.
-
-        Port And Domain Coordination:
-            It reads the service's tracked tables and the registry, builds the returned model itself
-            and decides no business rule. It decides no business rule. It reads only.
-
-        Side Effects:
-            It updates the service's tracked tables and, through a port, the live leg or the
-            backend; it stores no audio, transcript or phone number ever.
-
-        Error Handling:
-            A port failure propagates as its typed error with the cause attached; the method never
-            swallows it and always logs a cleanup failure before it continues.
-
-        Idempotency And Retries:
-            A repeated read returns the same tracked value; a write is not repeated because the
-            record is already in the target state.
-
-        Concurrency:
-            It is a coroutine on the one event loop; every await releases the loop and no lock is
-            held across one.
-
-        Performance Characteristics:
-            The cost is the port calls, each bounded by the HTTP timeout and retry constants, plus
-            one dictionary write per record.
-
-        Testing Support:
-            A test builds the service over the fake transport, speech and sink plus a frozen clock,
-            then asserts the tracked state, the port order and each typed failure.
-
-        Visibility:
-            Private: the service workflow calls it, and a test reaches it there.
+        A segment still queued is dropped unread, so no transcript text outlives the relay (L-111).
         """
         self._relay_tasks.pop(session_id, None)
         self._relay_producers.pop(session_id, None)
@@ -2831,59 +1434,14 @@ class MediaSessionService:
             self._discard_relay_queue(queue)
 
     def _forget_relay_when_ended(self, session_id: MediaSessionId) -> None:
-        """Untracks one session's relay pair once both of its tasks have ended.
+        """Untracks a session's relay pair now if both tasks ended, else once both do.
 
-        Purpose:
-            Each task still running gets a done callback holding the pair it belongs to; the one
-            that ends last finds both ended and untracks the pair, while the session still tracks
-            that same pair, so a relay whose own cleanup was cut short leaves nothing behind.
+        Each task still running gets a done callback holding the pair it belongs to; the one
+        that ends last finds both ended and untracks the pair, while the session still tracks
+        that same pair, so a relay whose own cleanup was cut short leaves nothing behind.
 
         Args:
-            session_id (MediaSessionId): The session whose relay and producer to untrack.
-
-        Returns:
-            None. The method returns no value; its effect is the tracked state it changes. The value
-            comes from the stored session record.
-
-        Raises:
-            None: the method raises no typed error of its own.
-
-        Workflow Orchestration:
-            The method runs these steps in order: (1) self._relay_tasks.get; (2)
-            self._relay_producers.get; (3) self._forget_relay. It awaits each step in order and
-            returns when the last one answers. No step is skipped. Every step is awaited. The method
-            is one bounded step of the service workflow.
-
-        Port And Domain Coordination:
-            It reads the service's tracked tables and the registry, builds the returned model itself
-            and decides no business rule. It decides no business rule. It reads only.
-
-        Side Effects:
-            It updates the service's tracked tables and, through a port, the live leg or the
-            backend; it stores no audio, transcript or phone number ever.
-
-        Error Handling:
-            A port failure propagates as its typed error with the cause attached; the method never
-            swallows it and always logs a cleanup failure before it continues.
-
-        Idempotency And Retries:
-            A repeated read returns the same tracked value; a write is not repeated because the
-            record is already in the target state.
-
-        Concurrency:
-            It is a coroutine on the one event loop; every await releases the loop and no lock is
-            held across one.
-
-        Performance Characteristics:
-            The cost is the port calls, each bounded by the HTTP timeout and retry constants, plus
-            one dictionary write per record.
-
-        Testing Support:
-            A test builds the service over the fake transport, speech and sink plus a frozen clock,
-            then asserts the tracked state, the port order and each typed failure.
-
-        Visibility:
-            Private: the service workflow calls it, and a test reaches it there.
+            session_id: The session whose relay and producer to untrack.
         """
         relay = self._relay_tasks.get(session_id)
         producer = self._relay_producers.get(session_id)
@@ -2905,63 +1463,7 @@ class MediaSessionService:
         producer: asyncio.Task[None] | None,
         ended: asyncio.Task[None],
     ) -> None:
-        """Untracks a relay pair once both have ended, unless another pair is tracked.
-
-        Purpose:
-            Untracks a relay pair once both have ended, unless another pair is tracked. It is one
-            bounded step of the service workflow. It returns the current session view. The method is
-            documented for this service.
-
-        Args:
-            session_id (MediaSessionId): the session id this step uses.
-            relay (asyncio.Task[None] | None): the relay this step uses.
-            producer (asyncio.Task[None] | None): the producer this step uses.
-            ended (asyncio.Task[None]): the ended this step uses.
-
-        Returns:
-            None. The method returns no value; its effect is the tracked state it changes. The value
-            comes from the stored session record.
-
-        Raises:
-            None: the method raises no typed error of its own.
-
-        Workflow Orchestration:
-            The method runs these steps in order: (1) self._relay_tasks.get; (2)
-            self._relay_producers.get; (3) self._forget_relay. It awaits each step in order and
-            returns when the last one answers. No step is skipped. Every step is awaited. The method
-            is one bounded step of the service workflow.
-
-        Port And Domain Coordination:
-            It reads the service's tracked tables and the registry, builds the returned model itself
-            and decides no business rule. It decides no business rule. It reads only.
-
-        Side Effects:
-            It updates the service's tracked tables and, through a port, the live leg or the
-            backend; it stores no audio, transcript or phone number ever.
-
-        Error Handling:
-            A port failure propagates as its typed error with the cause attached; the method never
-            swallows it and always logs a cleanup failure before it continues.
-
-        Idempotency And Retries:
-            A repeated read returns the same tracked value; a write is not repeated because the
-            record is already in the target state.
-
-        Concurrency:
-            It is a coroutine on the one event loop; every await releases the loop and no lock is
-            held across one.
-
-        Performance Characteristics:
-            The cost is the port calls, each bounded by the HTTP timeout and retry constants, plus
-            one dictionary write per record.
-
-        Testing Support:
-            A test builds the service over the fake transport, speech and sink plus a frozen clock,
-            then asserts the tracked state, the port order and each typed failure.
-
-        Visibility:
-            Private: the service workflow calls it, and a test reaches it there.
-        """
+        """Untracks a relay pair once both ended, unless the session tracks another pair."""
         _retrieve(ended)
         if self._relay_tasks.get(session_id) is not relay:
             return
@@ -2971,59 +1473,7 @@ class MediaSessionService:
             self._forget_relay(session_id)
 
     def _track_lifecycle(self, delivery: Coroutine[object, object, None]) -> asyncio.Task[None]:
-        """Runs one lifecycle delivery as a tracked task (L-126(4), L-127(4)).
-
-        Purpose:
-            Runs one lifecycle delivery as a tracked task (L-126(4), L-127(4)). It is one bounded
-            step of the service workflow. It returns the current session view. The method is
-            documented for this service.
-
-        Args:
-            delivery (Coroutine[object, object, None]): the delivery this step uses.
-
-        Returns:
-            asyncio.Task[None], built from the session record the method read or wrote. The value
-            comes from the stored session record.
-
-        Raises:
-            None: the method raises no typed error of its own.
-
-        Workflow Orchestration:
-            The method runs these steps in order: (1) self._lifecycle_tasks.add. It awaits each step
-            in order and returns when the last one answers. No step is skipped. Every step is
-            awaited. The method is one bounded step of the service workflow.
-
-        Port And Domain Coordination:
-            It reads the service's tracked tables and the registry, builds the returned model itself
-            and decides no business rule. It decides no business rule. It reads only.
-
-        Side Effects:
-            It updates the service's tracked tables and, through a port, the live leg or the
-            backend; it stores no audio, transcript or phone number ever.
-
-        Error Handling:
-            A port failure propagates as its typed error with the cause attached; the method never
-            swallows it and always logs a cleanup failure before it continues.
-
-        Idempotency And Retries:
-            A repeated read returns the same tracked value; a write is not repeated because the
-            record is already in the target state.
-
-        Concurrency:
-            It is a coroutine on the one event loop; every await releases the loop and no lock is
-            held across one.
-
-        Performance Characteristics:
-            The cost is the port calls, each bounded by the HTTP timeout and retry constants, plus
-            one dictionary write per record.
-
-        Testing Support:
-            A test builds the service over the fake transport, speech and sink plus a frozen clock,
-            then asserts the tracked state, the port order and each typed failure.
-
-        Visibility:
-            Private: the service workflow calls it, and a test reaches it there.
-        """
+        """Runs one lifecycle delivery as a tracked task (L-126(4), L-127(4))."""
         task = asyncio.create_task(delivery)
         self._lifecycle_tasks.add(task)
         task.add_done_callback(self._lifecycle_tasks.discard)
@@ -3032,56 +1482,8 @@ class MediaSessionService:
     async def _wait_lifecycle(self, task: asyncio.Task[None]) -> None:
         """Waits for one lifecycle delivery only until the shared answer bound (L-134).
 
-        Purpose:
-            The tracked delivery keeps running when the bound expires, so a slow webhook never
-            blocks the control answer and shutdown can still cancel and await it (L-126(4),
-            L-127(4)). It is one bounded step of the service workflow.
-
-        Args:
-            task (asyncio.Task[None]): the task this step uses.
-
-        Returns:
-            None. The method returns no value; its effect is the tracked state it changes. The value
-            comes from the stored session record.
-
-        Raises:
-            None: the method raises no typed error of its own.
-
-        Workflow Orchestration:
-            The method reads or writes the service's tracked state in one event-loop step. It awaits
-            each step in order and returns when the last one answers. No step is skipped. Every step
-            is awaited. The method is one bounded step of the service workflow.
-
-        Port And Domain Coordination:
-            It reads the service's tracked tables and the registry, builds the returned model itself
-            and decides no business rule. It decides no business rule. It reads only.
-
-        Side Effects:
-            It updates the service's tracked tables and, through a port, the live leg or the
-            backend; it stores no audio, transcript or phone number ever.
-
-        Error Handling:
-            A port failure propagates as its typed error with the cause attached; the method never
-            swallows it and always logs a cleanup failure before it continues.
-
-        Idempotency And Retries:
-            A repeated read returns the same tracked value; a write is not repeated because the
-            record is already in the target state.
-
-        Concurrency:
-            It is a coroutine on the one event loop; every await releases the loop and no lock is
-            held across one.
-
-        Performance Characteristics:
-            The cost is the port calls, each bounded by the HTTP timeout and retry constants, plus
-            one dictionary write per record.
-
-        Testing Support:
-            A test builds the service over the fake transport, speech and sink plus a frozen clock,
-            then asserts the tracked state, the port order and each typed failure.
-
-        Visibility:
-            Private: the service workflow calls it, and a test reaches it there.
+        The tracked delivery keeps running when the bound expires, so a slow webhook never blocks
+        the control answer and shutdown can still cancel and await it (L-126(4), L-127(4)).
         """
         try:
             await asyncio.wait_for(asyncio.shield(task), timeout=LIFECYCLE_ANSWER_WAIT_SECONDS)
@@ -3100,62 +1502,7 @@ class MediaSessionService:
         state: str,
         at_ms: int,
     ) -> None:
-        """Emits one lifecycle event; an exhausted webhook is dropped.
-
-        Purpose:
-            Emits one lifecycle event; an exhausted webhook is dropped. It is one bounded step of
-            the service workflow. It returns the current session view. The method is documented for
-            this service.
-
-        Args:
-            session (MediaSession): the session this step uses.
-            event (LifecycleEvent): the event this step uses.
-            state (str): the state this step uses.
-            at_ms (int): the at ms this step uses.
-
-        Returns:
-            None. The method returns no value; its effect is the tracked state it changes. The value
-            comes from the stored session record.
-
-        Raises:
-            None: the method raises no typed error of its own.
-
-        Workflow Orchestration:
-            The method runs these steps in order: (1) self._backend.session_lifecycle. It awaits
-            each step in order and returns when the last one answers. No step is skipped. Every step
-            is awaited. The method is one bounded step of the service workflow.
-
-        Port And Domain Coordination:
-            It awaits the backend collaborators in the workflow's order, builds the returned model
-            itself and decides no business rule. It decides no business rule. It reads only.
-
-        Side Effects:
-            It updates the service's tracked tables and, through a port, the live leg or the
-            backend; it stores no audio, transcript or phone number ever.
-
-        Error Handling:
-            A port failure propagates as its typed error with the cause attached; the method never
-            swallows it and always logs a cleanup failure before it continues.
-
-        Idempotency And Retries:
-            A repeated read returns the same tracked value; a write is not repeated because the
-            record is already in the target state.
-
-        Concurrency:
-            It is a coroutine on the one event loop; every await releases the loop and no lock is
-            held across one.
-
-        Performance Characteristics:
-            The cost is the port calls, each bounded by the HTTP timeout and retry constants, plus
-            one dictionary write per record.
-
-        Testing Support:
-            A test builds the service over the fake transport, speech and sink plus a frozen clock,
-            then asserts the tracked state, the port order and each typed failure.
-
-        Visibility:
-            Private: the service workflow calls it, and a test reaches it there.
-        """
+        """Emits one lifecycle event; an exhausted webhook is dropped, never raised."""
         try:
             await self._backend.session_lifecycle(
                 call_id=session.call_id,

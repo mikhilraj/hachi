@@ -86,8 +86,7 @@ check = """
 """
 
 [examples]
-correct = '''
-# src/{worker_package}/infrastructure/speech/speech_to_text_client.py — one port, polled
+correct = '''# src/{worker_package}/infrastructure/speech/speech_to_text_client.py — one port, polled
 from __future__ import annotations
 
 import json
@@ -117,13 +116,13 @@ _CLOSE_EVENT: Final[str] = "closed"
 
 
 def _batch_lines(batch: bytes) -> int:
-    """Counts a batch's lines without splitting it; a non-empty last line counts unterminated."""
+    """Counts a batch's lines without splitting it; an unterminated last line counts."""
     last_line = batch[batch.rfind(b"\n") + 1 :]
     return batch.count(b"\n") + (1 if last_line.strip() else 0)
 
 
 def _decode_line(line: bytes) -> TranscriptSegment | None:
-    """Decodes one transcript line once: a segment, or None for the provider's close object.
+    """Decodes one transcript line: a segment, or None for the close object.
 
     A null text never becomes the string "None" and a "false" flag never a final segment: the
     record is checked before a TranscriptSegment exists. json.loads raises RecursionError, not
@@ -165,9 +164,67 @@ def _decode_line(line: bytes) -> TranscriptSegment | None:
 class SpeechToTextClient:
     """Speaks to the in-region speech provider through the worker's one HTTP client.
 
-    Args:
-        http: The process-wide HTTP owner.
-        settings: The validated settings carrying the speech endpoint.
+    Purpose:
+        The class implements SpeechPort over the in-region speech endpoint: start posts a session
+        start, stop posts its release, and segments long-polls the transcript and yields each
+        decoded TranscriptSegment until the provider's explicit close. It reaches the network only
+        through the process's HttpClient and imports no provider SDK; it holds no business rule,
+        logs no audio or transcript and is the only place the provider's request and answer shapes
+        exist.
+
+    Port And Contract:
+        SpeechPort: start(session) and stop(session) are async and return None, and
+        segments(session) is an async iterator of TranscriptSegment. Every failure is a PortError
+        subclass, and no provider object, raw answer or dict leaves the class.
+
+    Attributes:
+        - `_http` (HttpClient): the process's HTTP owner; post_bytes() is the only call made on it
+        - `_base_url` (str): Settings.speech_endpoint; each request path extends it, never replaces
+          it
+
+    Public Methods:
+        - `start(...)`: serves SpeechPort.start; posts to /sessions and returns None
+        - `stop(...)`: serves SpeechPort.stop; posts to /sessions/release and returns None
+        - `segments(...)`: serves SpeechPort.segments; yields TranscriptSegment until the close line
+
+    Mapping:
+        start sends session_id and language as compact JSON and stop sends session_id. Each poll
+        asks for from_step_index, the first step not yet delivered; every answer line becomes a
+        TranscriptSegment from step_index, text and is_final, and the one object {"event": "closed"}
+        ends the stream.
+
+    Timeouts And Retries:
+        start and stop use HTTP_TIMEOUT_SECONDS; each poll passes SPEECH_POLL_TIMEOUT_SECONDS, above
+        the provider's hold time. The HTTP owner retries within MAX_ATTEMPTS, and a poll that times
+        out or answers empty is silent and starts another poll (L-131(2)).
+
+    Error Mapping:
+        A poll the provider refuses becomes SpeechRefusedError with the cause attached, as does a
+        malformed line or a batch past SPEECH_BATCH_MAX_LINES, refused before any segment is queued.
+        Every other HttpClient failure, PortUnavailableError from a poll included, propagates
+        unchanged; this class defines no timeout or availability error of its own.
+
+    Residency And Endpoints:
+        The one endpoint is Settings.speech_endpoint, whose host passed the in-region check (D15); a
+        path prefix on it is kept and extended by every request, and there is no fallback host.
+
+    Secrets:
+        The class holds no credential: this contract's speech provider takes none. A provider key
+        would become a Settings SecretStr with its own {PROJECT}_ key, [confirm] (L-134).
+
+    Connection Lifecycle:
+        The class borrows the HTTP owner and never closes it; main.py closes that owner at shutdown.
+        The transcript stream lasts until the provider's close line or until the service cancels the
+        relay reading it, and stop is posted by the service's leg release.
+
+    Testing Support:
+        Its tests run the real HttpClient over httpx.MockTransport: polling until the close line, a
+        final segment sharing a response with the close, a silent poll, a batch at and past its line
+        bound, the close in any JSON spelling, a kept path prefix and a refused malformed line.
+
+    Architecture Layer: Infrastructure
+
+    Bounded Context: Call Media
     """
 
     def __init__(self, *, http: HttpClient, settings: Settings) -> None:
