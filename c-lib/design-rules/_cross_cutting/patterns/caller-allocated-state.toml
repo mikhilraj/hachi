@@ -80,7 +80,7 @@ lifetime = "the state is valid from state_init until the wrapper frees it; it is
 name = "the native caller-buffer sizing protocol; it is not in the ABI (patterns/out-parameter.toml)"
 scope = "a variable-length output only: a result whose length depends on the input values or the state, which the caller cannot compute before the call. A fixed-length output, whose length the caller computes from its own arguments (bounds-checking.toml's mix_frames writes exactly frame_count * frame_samples samples), takes a raw pointer and a capacity in elements instead: the function documents that length as the required capacity, answers a smaller capacity with INVALID_ARGUMENT before any read or write, and writes no length back, because the caller already knows it"
 shape = "@param[out] out a pointer to one of the writable common typed spans ({c_prefix}_native_f32_span_t or {c_prefix}_native_mut_span_t): out->len is the capacity on entry, the required length after BUFFER_TOO_SMALL and the written length on OK; there is no separate out_len parameter"
-call_1 = "pass out->ptr = NULL and out->len = 0: the function writes the required length to out->len and returns {C_PREFIX}_NATIVE_STATUS_BUFFER_TOO_SMALL"
+call_1 = "pass out->ptr = NULL and out->len = 0: the function writes the required length to out->len and returns {C_PREFIX}_NATIVE_STATUS_BUFFER_TOO_SMALL; when the required length is 0 the empty span already fits, so call 1 returns OK with out->len = 0 and the caller makes no second call"
 call_2 = "pass out->ptr and out->len >= the required length: the function writes the values, sets out->len to the written length and returns {C_PREFIX}_NATIVE_STATUS_OK"
 too_small = "a call whose out->len is smaller than the required length returns BUFFER_TOO_SMALL, writes the required length to out->len and changes nothing else: no value at out->ptr is written and the state does not advance"
 null_handle = "out == NULL is INVALID_ARGUMENT; out->ptr == NULL with out->len != 0 is INVALID_ARGUMENT; out->ptr == NULL with out->len == 0 is call 1"
@@ -159,12 +159,14 @@ void {c_prefix}_native_{feature}_state_init(void *state);
 void {c_prefix}_native_{feature}_state_reset(void *state);
 
 /**
- * @brief Writes frame_len floats into out; two-call sizing, see the rule.
+ * @brief Writes the frame's peaks into out, in order; two-call sizing, see the rule.
  *
- * frame_len is at most {C_PREFIX}_NATIVE_{FEATURE}_MAX_FRAME_SAMPLES; a longer frame is refused
- * with INVALID_ARGUMENT before the sizing check and leaves out->len untouched.
+ * A peak is a sample above both of its neighbours, so how many the frame holds depends on the
+ * sample values and the caller cannot size out before the call. frame_len is at most
+ * {C_PREFIX}_NATIVE_{FEATURE}_MAX_FRAME_SAMPLES; a longer frame is refused with INVALID_ARGUMENT
+ * before the sizing check and leaves out->len untouched.
  */
-{C_PREFIX}_NATIVE_NODISCARD {c_prefix}_native_status_t {c_prefix}_native_{feature}_spectrum(
+{C_PREFIX}_NATIVE_NODISCARD {c_prefix}_native_status_t {c_prefix}_native_{feature}_peaks(
     void *state, const float *frame, size_t frame_len,
     {c_prefix}_native_f32_span_t *out);
 
@@ -178,6 +180,7 @@ void {c_prefix}_native_{feature}_state_reset(void *state);
 #include "common/{c_prefix}_native_checked.h"
 #include "common/{c_prefix}_native_status.h"
 
+#include <stdbool.h>
 #include <string.h>
 
 typedef struct {c_prefix}_native_{feature}_state_t {
@@ -207,11 +210,19 @@ void {c_prefix}_native_{feature}_state_reset(void *state) {
     {c_prefix}_native_{feature}_state_init(state);
 }
 
+/** @brief Whether frame[i] is above both neighbours; the first and the last sample never are. */
+static bool {c_prefix}_native_{feature}_is_peak(const float *frame, size_t frame_len, size_t i) {
+    // Bounds: i < frame_len <= MAX, so i + 1 cannot wrap; the guards keep i - 1 and i + 1 in range.
+    return i > 0U && i + 1U < frame_len && frame[i] > frame[i - 1U] && frame[i] > frame[i + 1U];
+}
+
 /* ✅ call 1 asks, call 2 writes; a too-small span changes nothing. */
-{C_PREFIX}_NATIVE_NODISCARD {c_prefix}_native_status_t {c_prefix}_native_{feature}_spectrum(
+{C_PREFIX}_NATIVE_NODISCARD {c_prefix}_native_status_t {c_prefix}_native_{feature}_peaks(
     void *state, const float *frame, size_t frame_len,
     {c_prefix}_native_f32_span_t *out) {
     {c_prefix}_native_{feature}_state_t typed;
+    size_t required = 0U;
+    size_t written = 0U;
 
     if (state == NULL || out == NULL) {
         return {C_PREFIX}_NATIVE_STATUS_INVALID_ARGUMENT;
@@ -226,20 +237,31 @@ void {c_prefix}_native_{feature}_state_reset(void *state) {
     if (frame_len > (size_t){C_PREFIX}_NATIVE_{FEATURE}_MAX_FRAME_SAMPLES) {
         return {C_PREFIX}_NATIVE_STATUS_INVALID_ARGUMENT;
     }
-    if (out->ptr == NULL || out->len < frame_len) {
-        out->len = frame_len;
+    // The count depends on the samples, so a read-only pass computes it before any write. A NULL
+    // out->ptr has out->len == 0 here, so it is too small exactly when a peak exists.
+    for (size_t i = 0U; i < frame_len; ++i) {
+        if ({c_prefix}_native_{feature}_is_peak(frame, frame_len, i)) {
+            ++required;
+        }
+    }
+    if (out->len < required) {
+        out->len = required;
         return {C_PREFIX}_NATIVE_STATUS_BUFFER_TOO_SMALL;
     }
 
     // The capacity is proven above, so the write starts here; the state advances only now.
     for (size_t i = 0U; i < frame_len; ++i) {
-        out->ptr[i] = frame[i];
+        if ({c_prefix}_native_{feature}_is_peak(frame, frame_len, i)) {
+            // Bounds: written counts the peaks before i, fewer than required <= out->len.
+            out->ptr[written] = frame[i];
+            ++written;
+        }
     }
     // The state is copied out of the caller's bytes, advanced and copied back.
     memcpy(&typed, state, sizeof typed);
     typed.frames += 1U;
     memcpy(state, &typed, sizeof typed);
-    out->len = frame_len;
+    out->len = written;
     return {C_PREFIX}_NATIVE_STATUS_OK;
 }
 
@@ -248,7 +270,7 @@ void {c_prefix}_native_{feature}_state_reset(void *state) {
  *   let state = unsafe { alloc(layout) };
  *   state_init(state.cast());
  *   let mut out = f32_span_t { ptr: null_mut(), len: 0 };
- *   let first = spectrum(state.cast(), frame.as_ptr(), frame.len(), &mut out);
+ *   let first = peaks(state.cast(), frame.as_ptr(), frame.len(), &mut out);
  *   ...
  */
 

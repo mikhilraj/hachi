@@ -149,13 +149,14 @@ code = '''
 /**
  * @file test_frame.c
  *
- * @brief Unit tests of the frame unit: the two-call sizing, the refusals and one vector.
+ * @brief Unit tests of the frame unit: the two-call sizing, the refusals and the peak vector.
  *
  * The test reaches the unit through its FFI header only and links {c_prefix}_native.
  *
  * @par Test Scope
- * Exercise both sizing calls, check the refusal statuses and compare the copied vector bit for bit.
- * The copy preserves every input byte, so the comparison needs no tolerance.
+ * Exercise both sizing calls, the short span and a frame with no peak, check the refusal statuses
+ * and compare the peaks bit for bit. A peak is an input sample copied unchanged, so the comparison
+ * needs no tolerance.
  *
  * @par Fixtures
  * Synthetic vectors from tools/generate_frame_vectors.py (seed 7).
@@ -184,9 +185,11 @@ code = '''
 
 #define {C_PREFIX}_TEST_STATE_BYTES 256U
 
-// Synthetic input and expected output; the unit copies f32 values, so this is bit-exact.
-static const float frame_in[4] = {0.5f, -0.25f, 1.0f, 0.0f};
-static const float frame_copy[4] = {0.5f, -0.25f, 1.0f, 0.0f};
+// Synthetic input: two samples rise above both neighbours, so the peaks are two of the six, and a
+// rising ramp of the same length has none. The unit copies f32 values, so this is bit-exact.
+static const float frame_in[6] = {0.0f, 0.5f, -0.25f, 1.0f, 0.0f, 0.75f};
+static const float frame_peaks[2] = {0.5f, 1.0f};
+static const float frame_ramp[6] = {0.0f, 0.25f, 0.5f, 0.75f, 1.0f, 1.25f};
 
 static bool expect_state_storage_fits(void) {
     const bool fits = {c_prefix}_native_{feature}_state_size() <= {C_PREFIX}_TEST_STATE_BYTES &&
@@ -196,39 +199,53 @@ static bool expect_state_storage_fits(void) {
     return fits;
 }
 
-static void test_protocol_refusals_and_copy(void) {
+static void test_protocol_refusals_and_peaks(void) {
     _Alignas(max_align_t) uint8_t state[{C_PREFIX}_TEST_STATE_BYTES];
-    float output[4];
+    float output[6];
     uint8_t sentinel[sizeof output];
     {c_prefix}_native_f32_span_t ask = {NULL, 0U};
-    {c_prefix}_native_f32_span_t out = {output, 4U};
+    {c_prefix}_native_f32_span_t out = {output, 1U};
 
     {c_prefix}_native_{feature}_state_init(state);
-
-    // Call 1 asks for the required sample count; a {NULL, 0} span writes no byte.
-    {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_NATIVE_STATUS_BUFFER_TOO_SMALL,
-                             {c_prefix}_native_{feature}_spectrum(state, frame_in, 4U, &ask));
-    {C_PREFIX}_ASSERT_EQ_SIZE(4U, ask.len);
-
-    // Call 2 writes the copy, bit-exact, updating out.len to the written count.
-    {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_NATIVE_STATUS_OK,
-                             {c_prefix}_native_{feature}_spectrum(state, frame_in, 4U, &out));
-    {C_PREFIX}_ASSERT_EQ_SIZE(4U, out.len);
-    {C_PREFIX}_ASSERT_MEM_EQ(frame_copy, output, sizeof output);
-
-    // A length over the limit, a NULL pointer with a positive length, and a NULL out span.
     memset(sentinel, 0xAA, sizeof sentinel);
     memset(output, 0xAA, sizeof output);
-    out.len = 4U;
+
+    // Call 1 asks for the peak count, which only the samples decide; {NULL, 0} writes no byte.
+    {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_NATIVE_STATUS_BUFFER_TOO_SMALL,
+                             {c_prefix}_native_{feature}_peaks(state, frame_in, 6U, &ask));
+    {C_PREFIX}_ASSERT_EQ_SIZE(2U, ask.len);
+
+    // A span one short answers the same count and writes nothing.
+    {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_NATIVE_STATUS_BUFFER_TOO_SMALL,
+                             {c_prefix}_native_{feature}_peaks(state, frame_in, 6U, &out));
+    {C_PREFIX}_ASSERT_EQ_SIZE(2U, out.len);
+    {C_PREFIX}_ASSERT_MEM_EQ(sentinel, output, sizeof output);
+
+    // Call 2 writes the peaks, bit-exact, updating out.len to the written count.
+    out.len = 6U;
+    {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_NATIVE_STATUS_OK,
+                             {c_prefix}_native_{feature}_peaks(state, frame_in, 6U, &out));
+    {C_PREFIX}_ASSERT_EQ_SIZE(2U, out.len);
+    {C_PREFIX}_ASSERT_MEM_EQ(frame_peaks, output, sizeof frame_peaks);
+
+    // A frame with no peak already fits the empty span: call 1 answers OK with a length of 0.
+    ask.len = 0U;
+    {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_NATIVE_STATUS_OK,
+                             {c_prefix}_native_{feature}_peaks(state, frame_ramp, 6U, &ask));
+    {C_PREFIX}_ASSERT_EQ_SIZE(0U, ask.len);
+
+    // A length over the limit, a NULL pointer with a positive length, and a NULL out span.
+    memset(output, 0xAA, sizeof output);
+    out.len = 6U;
     {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_NATIVE_STATUS_INVALID_ARGUMENT,
-                             {c_prefix}_native_{feature}_spectrum(
+                             {c_prefix}_native_{feature}_peaks(
                                  state, frame_in, 4096U,   // above the feature's documented max
                                  &out));
-    {C_PREFIX}_ASSERT_EQ_SIZE(4U, out.len);   // refused before the capacity check: len untouched
+    {C_PREFIX}_ASSERT_EQ_SIZE(6U, out.len);   // refused before the capacity check: len untouched
     {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_NATIVE_STATUS_INVALID_ARGUMENT,
-                             {c_prefix}_native_{feature}_spectrum(state, NULL, 1U, &out));
+                             {c_prefix}_native_{feature}_peaks(state, NULL, 1U, &out));
     {C_PREFIX}_ASSERT_STATUS({C_PREFIX}_NATIVE_STATUS_INVALID_ARGUMENT,
-                             {c_prefix}_native_{feature}_spectrum(state, frame_in, 4U, NULL));
+                             {c_prefix}_native_{feature}_peaks(state, frame_in, 6U, NULL));
     {C_PREFIX}_ASSERT_MEM_EQ(sentinel, output, sizeof output);   // the refusals wrote nothing
 
     {c_prefix}_native_{feature}_state_reset(state);
@@ -252,7 +269,7 @@ int main(void) {
     if (!expect_state_storage_fits()) {
         return {C_PREFIX}_TEST_EXIT();
     }
-    {C_PREFIX}_RUN(test_protocol_refusals_and_copy);
+    {C_PREFIX}_RUN(test_protocol_refusals_and_peaks);
     {C_PREFIX}_RUN(test_softness_tolerance);
     return {C_PREFIX}_TEST_EXIT();
 }
